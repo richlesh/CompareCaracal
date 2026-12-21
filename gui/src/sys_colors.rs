@@ -19,7 +19,11 @@ pub struct Rgb {
 /// The colors we theme with: the selection background/foreground (selected
 /// match row, text/poster selection) and the control accent (progress bar).
 pub struct SystemColors {
+    // The app's selection/highlight color is now chosen by the user in
+    // Settings; the OS values are still read but only the accent is used.
+    #[allow(dead_code)]
     pub highlight: Rgb,
+    #[allow(dead_code)]
     pub highlight_text: Rgb,
     pub accent: Rgb,
 }

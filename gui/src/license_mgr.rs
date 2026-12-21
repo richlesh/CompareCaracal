@@ -18,6 +18,8 @@ use sha2::Sha256;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::colors::HighlightColors;
+use crate::filters::NamedFilter;
 use crate::license::LICENSE_SALT;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -80,7 +82,8 @@ pub struct Settings {
     /// Email the license key was issued to.
     #[serde(default)]
     pub license_email: String,
-    /// Number of successful operations, used to show the splash every N.
+    /// Number of times Compare or Synchronize was pressed; every
+    /// [`NAG_EVERY`] presses the donation splash is shown to unlicensed users.
     #[serde(default)]
     pub use_count: u64,
     /// UI theme: "Light" or "Dark". Defaults to Dark (see `default_theme`) so
@@ -94,20 +97,29 @@ pub struct Settings {
     /// Default compare method: "Metadata" (size and time), "Hash" or "Bytes".
     #[serde(default = "default_compare_mode")]
     pub compare_mode: String,
-    /// Include names that start with a dot.
-    #[serde(default)]
-    pub show_hidden: bool,
     /// Move deleted files to the OS trash instead of removing them.
     #[serde(default = "default_true")]
     pub use_trash: bool,
+    /// Folder view: "Unified" (one tree) or "SideBySide" (left and right panels).
+    #[serde(default = "default_view_mode")]
+    pub view_mode: String,
+    /// Highlight colors for the Light theme (see `colors.rs`).
+    #[serde(default)]
+    pub highlight_light: HighlightColors,
+    /// Highlight colors for the Dark theme.
+    #[serde(default)]
+    pub highlight_dark: HighlightColors,
     /// Last folders compared, restored at startup.
     #[serde(default)]
     pub last_left: String,
     #[serde(default)]
     pub last_right: String,
-    /// Exclude patterns from the last session (comma separated).
+    /// Saved named filter sets.
     #[serde(default)]
-    pub exclude_patterns: String,
+    pub filters: Vec<NamedFilter>,
+    /// Name of the filter in use; empty means none.
+    #[serde(default)]
+    pub active_filter: String,
     /// Most recent comparisons, newest first (left, right).
     #[serde(default)]
     pub recent: Vec<(String, String)>,
@@ -117,9 +129,16 @@ fn default_compare_mode() -> String {
     "Metadata".to_string()
 }
 
+fn default_view_mode() -> String {
+    "Unified".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
+
+/// The donation splash appears on every Nth press of Compare or Synchronize.
+pub const NAG_EVERY: u64 = 5;
 
 /// Maximum remembered comparisons.
 pub const MAX_RECENT: usize = 20;
@@ -187,14 +206,38 @@ fn migrate_legacy(legacy: &Path, new: &Path) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Where a test thread keeps its settings instead of the user's home.
+    pub static TEST_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The folder whose `.config/glowingcat` holds the settings file.
+fn settings_home() -> PathBuf {
+    #[cfg(test)]
+    if let Some(h) = TEST_HOME.with(|t| t.borrow().clone()) {
+        return h;
+    }
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
 impl Default for Settings {
     fn default() -> Self {
         // Deserializing an empty object applies every field's serde default.
-        serde_json::from_str("{}").expect("empty settings deserialize")
+        let s: Settings = serde_json::from_str("{}").expect("empty settings deserialize");
+        s.sanitized()
     }
 }
 
 impl Settings {
+    /// Fill in default highlight colors for blank or invalid entries.
+    pub fn sanitized(mut self) -> Self {
+        self.highlight_light = std::mem::take(&mut self.highlight_light).sanitized(false);
+        self.highlight_dark = std::mem::take(&mut self.highlight_dark).sanitized(true);
+        self
+    }
+
     /// Index of the compare method in the UI combo (0 size+time, 1 hash, 2 bytes).
     pub fn mode_index(&self) -> i32 {
         match self.compare_mode.to_ascii_lowercase().as_str() {
@@ -213,6 +256,19 @@ impl Settings {
         .to_string()
     }
 
+    /// View mode index: 0 = Unified, 1 = Side-by-Side.
+    pub fn view_mode_index(&self) -> i32 {
+        if self.view_mode.eq_ignore_ascii_case("SideBySide") {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub fn view_mode_from_index(i: i32) -> String {
+        if i == 1 { "SideBySide" } else { "Unified" }.to_string()
+    }
+
     /// Remember a comparison (moves it to the front, dedupes, caps the list).
     pub fn remember(&mut self, left: &str, right: &str) {
         self.last_left = left.to_string();
@@ -228,7 +284,7 @@ impl Settings {
     /// dir (0700 on Unix) and migrates the legacy `~/.comparecaracal-settings.json`
     /// the first time it is resolved.
     pub fn path() -> PathBuf {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let home = settings_home();
         let dir = home.join(".config").join("glowingcat");
         ensure_private_dir(&dir);
         let p = dir.join("comparecaracal-settings.json");
@@ -239,7 +295,9 @@ impl Settings {
     /// Load settings, returning defaults if the file is missing or unreadable.
     pub fn load() -> Self {
         match std::fs::read_to_string(Self::path()) {
-            Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
+            Ok(s) => serde_json::from_str::<Settings>(&s)
+                .map(Settings::sanitized)
+                .unwrap_or_default(),
             Err(_) => Self::default(),
         }
     }
@@ -248,6 +306,13 @@ impl Settings {
     pub fn save(&self) -> std::io::Result<()> {
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         write_private(&Self::path(), json.as_bytes())
+    }
+
+    /// Count one press of Compare or Synchronize. Returns true when the
+    /// donation splash is due: every `every`th press, never for licensed users.
+    pub fn register_use(&mut self, every: u64) -> bool {
+        self.use_count = self.use_count.wrapping_add(1);
+        every > 0 && self.use_count % every == 0 && !self.is_licensed()
     }
 
     /// Whether the saved license is currently valid.
@@ -299,6 +364,30 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splash_is_due_every_fifth_press_for_unlicensed_users() {
+        let mut s = Settings::default();
+        let due: Vec<bool> = (0..12).map(|_| s.register_use(NAG_EVERY)).collect();
+        assert_eq!(
+            due,
+            vec![false, false, false, false, true, false, false, false, false, true, false, false]
+        );
+        assert_eq!(s.use_count, 12);
+    }
+
+    #[test]
+    fn licensed_users_are_never_nagged_but_presses_still_count() {
+        let email = "a@example.com";
+        let mut s = Settings {
+            license_email: email.to_string(),
+            license_key: expected_key(email),
+            ..Settings::default()
+        };
+        assert!(s.is_licensed());
+        assert!((0..20).all(|_| !s.register_use(NAG_EVERY)));
+        assert_eq!(s.use_count, 20);
+    }
 
     #[test]
     fn expected_key_is_16_upper_hex() {

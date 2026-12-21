@@ -13,11 +13,12 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
 use comparecaracal_core::compare::{Phase, Progress};
+use comparecaracal_core::fileops;
 use comparecaracal_core::sync::{
     build_plan, execute, summarize, Action, ActionKind, DeleteMode, ExecOptions, ExecProgress,
     Report, Side, SyncMode,
@@ -29,11 +30,17 @@ use comparecaracal_core::{
     compare_dirs, CancelToken, CompareMode, CompareOptions, DiffResult, EntryKind, Filter, Meta,
     Newer, Status,
 };
-use slint::{ComponentHandle, ModelRc, SharedPixelBuffer, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedPixelBuffer, SharedString, VecModel};
 
-use crate::license_mgr::Settings;
+use crate::colors::{self, HighlightColors};
+use crate::filters::{self, NamedFilter};
+use crate::license_mgr::{Settings, NAG_EVERY};
+use crate::selection::{self, RowRef, SelItem, Selection};
 
 slint::include_modules!();
+
+/// Command-line flag marking a window opened by File > New.
+const NEW_WINDOW_ARG: &str = "--new-window";
 
 /// Largest file opened in the text diff window.
 const MAX_TEXT_BYTES: u64 = 50 * 1024 * 1024;
@@ -44,16 +51,60 @@ enum Msg {
     CompareDone(Result<DiffResult, String>),
     SyncProgress(ExecProgress),
     SyncDone(Result<Report, String>),
+    /// A copy, move or delete of selected items finished; the text is the
+    /// status line to show.
+    OpDone(String),
+}
+
+/// An action waiting for the user to confirm it.
+enum Pending {
+    Copy { side: usize, rels: Vec<PathBuf> },
+    Move { side: usize, rels: Vec<PathBuf> },
+    Delete { side: usize, rels: Vec<PathBuf> },
 }
 
 struct Controller {
     settings: Settings,
+    /// Selected items in the Side-by-Side lists (one set per list).
+    selection: Selection,
+    /// The model behind the folder rows, kept so selection changes can update
+    /// single rows.
+    rows_model: Rc<VecModel<FolderRow>>,
+    /// "Compare to…": the item (list, relative path) waiting for a partner.
+    pick: Option<(usize, PathBuf)>,
+    /// Confirmation dialog in progress.
+    pending: Option<Pending>,
+    /// Item being renamed (list, relative path).
+    rename_target: Option<(usize, PathBuf)>,
+    /// A copy, move or delete is running on a worker thread.
+    op_running: bool,
+    /// Keep the open/closed folders when the next result arrives even though
+    /// its roots differ (set after "Set as Base", which re-maps them).
+    keep_open_once: bool,
     theme_before_settings: bool,
+    /// Highlight colors in use, index 0 = Light, 1 = Dark. Edited live by the
+    /// Settings dialog; written back to `settings` on Save, reset on Cancel.
+    colors: [HighlightColors; 2],
+    /// A refresh was requested while a comparison was running; it starts as
+    /// soon as that one stops. `queued_from_user` is true if any of the queued
+    /// requests came from the user (so it is recorded in Recents).
+    refresh_queued: bool,
+    queued_from_user: bool,
+    /// Hides the donation splash again after a while.
+    splash_timer: slint::Timer,
+    /// Show the splash when the running synchronization finishes.
+    nag_after_sync: bool,
+    /// Name of the filter open in the editor (None when adding a new one).
+    filter_editing: Option<String>,
+    /// Rows of the highlight-color editor in the Settings dialog.
+    hl_model: Rc<VecModel<HlRow>>,
     font_index_before_settings: i32,
     /// The latest comparison.
     result: Option<Arc<DiffResult>>,
-    /// Folders (relative paths) collapsed in the tree.
+    /// Unified view: folders (relative paths) the user collapsed.
     collapsed: HashSet<PathBuf>,
+    /// Side-by-Side view: folders the user expanded (all start closed).
+    expanded: HashSet<PathBuf>,
     /// For each row shown, the index into `result.entries`.
     visible: Vec<usize>,
     cancel: Option<CancelToken>,
@@ -81,20 +132,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     let window = MainWindow::new()?;
     let (tx, rx) = channel::<Msg>();
 
-    let ctrl: Ctrl = Rc::new(RefCell::new(Controller {
-        settings: Settings::load(),
-        theme_before_settings: true,
-        font_index_before_settings: 0,
-        result: None,
-        collapsed: HashSet::new(),
-        visible: Vec::new(),
-        cancel: None,
-        tx,
-        plan: Vec::new(),
-        sync_cancel: None,
-        diff_windows: Vec::new(),
-        next_window_id: 0,
-    }));
+    let ctrl = new_controller(Settings::load(), tx);
 
     window.set_app_version(SharedString::from(env!("CARGO_PKG_VERSION")));
     #[cfg(not(target_os = "macos"))]
@@ -104,10 +142,31 @@ pub fn run() -> Result<(), slint::PlatformError> {
         window.set_window_icon(icon);
     }
 
+    {
+        let mut c = ctrl.borrow_mut();
+        c.colors = [
+            c.settings.highlight_light.clone(),
+            c.settings.highlight_dark.clone(),
+        ];
+        window.set_highlight_rows(ModelRc::from(c.hl_model.clone()));
+    }
+    window.set_highlight_presets(ModelRc::new(VecModel::from(
+        colors::PRESETS
+            .iter()
+            .map(|h| {
+                let [r, g, b] = colors::parse_hex(h).unwrap_or([128, 128, 128]);
+                Swatch {
+                    color: slint::Color::from_rgb_u8(r, g, b),
+                    hex: SharedString::from(*h),
+                }
+            })
+            .collect::<Vec<_>>(),
+    )));
     let licensed = ctrl.borrow().settings.is_licensed();
     window.set_about_licensed(licensed);
     let dark = ctrl.borrow().settings.theme_is_dark();
     window.set_theme_dark(dark);
+    apply_highlight_colors(&ctrl, &window);
     window.set_settings_theme_index(if dark { 1 } else { 0 });
     {
         let idx = ctrl.borrow().settings.font_size_index();
@@ -116,16 +175,20 @@ pub fn run() -> Result<(), slint::PlatformError> {
     }
     apply_system_colors(&window);
 
-    // Restore the last session, then let command-line arguments override it.
+    // A window opened with File > New starts with empty paths; otherwise
+    // restore the last session. Command-line arguments override either.
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let fresh = args.iter().any(|a| a == NEW_WINDOW_ARG);
+    args.retain(|a| a != NEW_WINDOW_ARG);
     {
         let c = ctrl.borrow();
-        window.set_left_path(SharedString::from(c.settings.last_left.clone()));
-        window.set_right_path(SharedString::from(c.settings.last_right.clone()));
-        window.set_exclude_patterns(SharedString::from(c.settings.exclude_patterns.clone()));
+        if !fresh {
+            window.set_left_path(SharedString::from(c.settings.last_left.clone()));
+            window.set_right_path(SharedString::from(c.settings.last_right.clone()));
+        }
         window.set_mode_index(c.settings.mode_index());
-        window.set_show_hidden(c.settings.show_hidden);
+        window.set_view_mode(c.settings.view_mode_index());
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let mut start_compare = false;
     let mut start_diff: Option<(PathBuf, PathBuf)> = None;
     if let Some(a) = args.first() {
@@ -153,33 +216,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
             Duration::from_millis(40),
             move || {
                 let Some(w) = weak.upgrade() else { return };
-                // Collapse bursts of progress messages into the latest one.
-                let mut last_progress = None;
-                let mut last_sync_progress = None;
-                while let Ok(msg) = rx.try_recv() {
-                    match msg {
-                        Msg::Progress(p) => last_progress = Some(p),
-                        Msg::SyncProgress(p) => last_sync_progress = Some(p),
-                        Msg::CompareDone(r) => on_compare_done(&ctrl, &w, r),
-                        Msg::SyncDone(r) => on_sync_done(&ctrl, &w, r),
-                    }
-                }
-                if let Some(p) = last_progress {
-                    if w.get_busy() {
-                        w.set_progress_text(SharedString::from(progress_text(p)));
-                    }
-                }
-                if let Some(p) = last_sync_progress {
-                    if w.get_sync_running() {
-                        w.set_sync_progress(SharedString::from(format!(
-                            "{} of {} actions, {} of {}",
-                            p.actions_done,
-                            p.actions_total,
-                            format_bytes(p.bytes_done),
-                            format_bytes(p.bytes_total)
-                        )));
-                    }
-                }
+                drain_messages(&ctrl, &w, &rx);
             },
         );
     }
@@ -187,28 +224,54 @@ pub fn run() -> Result<(), slint::PlatformError> {
     #[cfg(target_os = "macos")]
     let _macos_menu = crate::menu_macos::install(&window);
 
-    let splash_timer = slint::Timer::default();
-    if !licensed {
-        window.set_show_splash(true);
-        let handle = window.as_weak();
-        splash_timer.start(
-            slint::TimerMode::SingleShot,
-            Duration::from_secs(20),
-            move || {
-                if let Some(w) = handle.upgrade() {
-                    w.set_show_splash(false);
-                }
-            },
-        );
+    // A window opened from the File menu does not nag again at startup.
+    if !licensed && !fresh {
+        show_nag(&ctrl, &window);
     }
 
     if let Some((a, b)) = start_diff {
         open_text_diff(&ctrl, &window, &a, &b);
     } else if start_compare {
-        start_compare_run(&ctrl, &window);
+        start_compare_run(&ctrl, &window, false);
     }
 
+    install_drag_and_drop(&window, &ctrl);
+    refresh_recents(&ctrl, &window);
+    refresh_filter_ui(&ctrl, &window);
+
     window.run()
+}
+
+/// Handle everything the worker threads have sent. A burst of progress
+/// messages collapses into the latest one.
+fn drain_messages(ctrl: &Ctrl, w: &MainWindow, rx: &Receiver<Msg>) {
+    let mut last_progress = None;
+    let mut last_sync_progress = None;
+    while let Ok(msg) = rx.try_recv() {
+        match msg {
+            Msg::Progress(p) => last_progress = Some(p),
+            Msg::SyncProgress(p) => last_sync_progress = Some(p),
+            Msg::CompareDone(r) => on_compare_done(ctrl, w, r),
+            Msg::SyncDone(r) => on_sync_done(ctrl, w, r),
+            Msg::OpDone(m) => on_op_done(ctrl, w, m),
+        }
+    }
+    if let Some(p) = last_progress {
+        if w.get_busy() {
+            w.set_progress_text(SharedString::from(progress_text(p)));
+        }
+    }
+    if let Some(p) = last_sync_progress {
+        if w.get_sync_running() {
+            w.set_sync_progress(SharedString::from(format!(
+                "{} of {} actions, {} of {}",
+                p.actions_done,
+                p.actions_total,
+                format_bytes(p.bytes_done),
+                format_bytes(p.bytes_total)
+            )));
+        }
+    }
 }
 
 fn progress_text(p: Progress) -> String {
@@ -218,14 +281,88 @@ fn progress_text(p: Progress) -> String {
     }
 }
 
+fn new_controller(settings: Settings, tx: Sender<Msg>) -> Ctrl {
+    Rc::new(RefCell::new(Controller {
+        settings,
+        selection: Selection::default(),
+        rows_model: Rc::new(VecModel::default()),
+        pick: None,
+        pending: None,
+        rename_target: None,
+        op_running: false,
+        keep_open_once: false,
+        theme_before_settings: true,
+        refresh_queued: false,
+        queued_from_user: false,
+        splash_timer: slint::Timer::default(),
+        nag_after_sync: false,
+        filter_editing: None,
+        colors: [HighlightColors::light(), HighlightColors::dark()],
+        hl_model: Rc::new(VecModel::default()),
+        font_index_before_settings: 0,
+        result: None,
+        collapsed: HashSet::new(),
+        expanded: HashSet::new(),
+        visible: Vec::new(),
+        cancel: None,
+        tx,
+        plan: Vec::new(),
+        sync_cancel: None,
+        diff_windows: Vec::new(),
+        next_window_id: 0,
+    }))
+}
+
 /// Register every UI callback against the controller.
 fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
+    {
+        let h = window.as_weak();
+        window.on_new_window(move || {
+            if let Err(e) = open_new_window() {
+                if let Some(w) = h.upgrade() {
+                    w.set_status(SharedString::from(format!(
+                        "Could not open a new window: {e}"
+                    )));
+                }
+            }
+        });
+    }
     // ---- Compare ----
     {
         let (ctrl, h) = (ctrl.clone(), window.as_weak());
         window.on_compare(move || {
             if let Some(w) = h.upgrade() {
-                start_compare_run(&ctrl, &w);
+                let due = count_use(&ctrl);
+                start_compare_run(&ctrl, &w, true);
+                if due {
+                    show_nag(&ctrl, &w);
+                }
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_open_recent(move |i| {
+            if let Some(w) = h.upgrade() {
+                let pair = ctrl.borrow().settings.recent.get(i as usize).cloned();
+                if let Some((l, r)) = pair {
+                    w.set_left_path(SharedString::from(l));
+                    w.set_right_path(SharedString::from(r));
+                    start_compare_run(&ctrl, &w, true);
+                }
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_clear_recents(move || {
+            if let Some(w) = h.upgrade() {
+                {
+                    let mut c = ctrl.borrow_mut();
+                    c.settings.recent.clear();
+                    let _ = c.settings.save();
+                }
+                refresh_recents(&ctrl, &w);
             }
         });
     }
@@ -238,32 +375,59 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
         });
     }
     {
-        let h = window.as_weak();
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
         window.on_browse_left(move || {
             if let Some(w) = h.upgrade() {
                 if let Some(p) = pick_folder(w.get_left_path().as_str()) {
                     w.set_left_path(SharedString::from(p));
+                    refresh_compare(&ctrl, &w, true);
                 }
             }
         });
     }
     {
-        let h = window.as_weak();
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
         window.on_browse_right(move || {
             if let Some(w) = h.upgrade() {
                 if let Some(p) = pick_folder(w.get_right_path().as_str()) {
                     w.set_right_path(SharedString::from(p));
+                    refresh_compare(&ctrl, &w, true);
                 }
             }
         });
     }
     {
-        let h = window.as_weak();
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_up_left(move || {
+            if let Some(w) = h.upgrade() {
+                go_up(&ctrl, &w, true, false);
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_up_right(move || {
+            if let Some(w) = h.upgrade() {
+                go_up(&ctrl, &w, false, true);
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_up_both(move || {
+            if let Some(w) = h.upgrade() {
+                go_up(&ctrl, &w, true, true);
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
         window.on_swap_sides(move || {
             if let Some(w) = h.upgrade() {
                 let (l, r) = (w.get_left_path(), w.get_right_path());
                 w.set_left_path(r);
                 w.set_right_path(l);
+                refresh_compare(&ctrl, &w, true);
             }
         });
     }
@@ -277,9 +441,22 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
     }
     {
         let (ctrl, h) = (ctrl.clone(), window.as_weak());
-        window.on_toggle_dir(move |i| {
+        window.on_view_mode_changed(move |mode| {
             if let Some(w) = h.upgrade() {
-                toggle_dir(&ctrl, &w, i);
+                {
+                    let mut c = ctrl.borrow_mut();
+                    c.settings.view_mode = Settings::view_mode_from_index(mode);
+                    let _ = c.settings.save();
+                }
+                rebuild_rows(&ctrl, &w);
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_toggle_dir(move |i, all| {
+            if let Some(w) = h.upgrade() {
+                toggle_dir(&ctrl, &w, i, all);
             }
         });
     }
@@ -288,6 +465,139 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
         window.on_row_double_clicked(move |i| {
             if let Some(w) = h.upgrade() {
                 row_activated(&ctrl, &w, i);
+            }
+        });
+    }
+
+    // ---- Selection and the right-click menu ----
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_row_clicked(move |row, side, shift, toggle| {
+            if let Some(w) = h.upgrade() {
+                on_row_clicked(&ctrl, &w, row, side, shift, toggle);
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_row_context(move |row, side| {
+            if let Some(w) = h.upgrade() {
+                on_row_context(&ctrl, &w, row, side);
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_ctx_action(move |id| {
+            if let Some(w) = h.upgrade() {
+                on_ctx_action(&ctrl, &w, id.as_str());
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_pick_cancel(move || {
+            if let Some(w) = h.upgrade() {
+                cancel_pick(&ctrl, &w);
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_confirm_yes(move || {
+            if let Some(w) = h.upgrade() {
+                confirm_yes(&ctrl, &w);
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_confirm_no(move || {
+            if let Some(w) = h.upgrade() {
+                ctrl.borrow_mut().pending = None;
+                w.set_show_confirm(false);
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_rename_ok(move || {
+            if let Some(w) = h.upgrade() {
+                rename_ok(&ctrl, &w);
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_rename_cancel(move || {
+            if let Some(w) = h.upgrade() {
+                ctrl.borrow_mut().rename_target = None;
+                w.set_show_rename(false);
+            }
+        });
+    }
+
+    // ---- Named filters ----
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_filter_selected(move |i| {
+            if let Some(w) = h.upgrade() {
+                select_filter(&ctrl, &w, i);
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_filter_add(move || {
+            if let Some(w) = h.upgrade() {
+                open_filter_dialog(&ctrl, &w, None);
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_filter_edit(move || {
+            if let Some(w) = h.upgrade() {
+                let name = ctrl.borrow().settings.active_filter.clone();
+                if !name.is_empty() {
+                    open_filter_dialog(&ctrl, &w, Some(name));
+                }
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_filter_save(move || {
+            if let Some(w) = h.upgrade() {
+                save_filter_dialog(&ctrl, &w);
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_filter_delete(move || {
+            if let Some(w) = h.upgrade() {
+                delete_filter_dialog(&ctrl, &w);
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_filter_cancel(move || {
+            if let Some(w) = h.upgrade() {
+                ctrl.borrow_mut().filter_editing = None;
+                w.set_show_filter_edit(false);
+            }
+        });
+    }
+    {
+        let h = window.as_weak();
+        window.on_filter_clear(move || {
+            if let Some(w) = h.upgrade() {
+                w.set_fe_include_files(SharedString::new());
+                w.set_fe_exclude_files(SharedString::new());
+                w.set_fe_include_folders(SharedString::new());
+                w.set_fe_exclude_folders(SharedString::new());
             }
         });
     }
@@ -327,6 +637,10 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
         let (ctrl, h) = (ctrl.clone(), window.as_weak());
         window.on_sync_run(move || {
             if let Some(w) = h.upgrade() {
+                // The splash would land on top of the Sync dialog, so it waits
+                // until the synchronization has finished.
+                let due = count_use(&ctrl);
+                ctrl.borrow_mut().nag_after_sync = due;
                 start_sync(&ctrl, &w);
             }
         });
@@ -428,6 +742,7 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
         window.on_settings_cancel(move || {
             if let Some(w) = h.upgrade() {
                 let prev = ctrl.borrow().theme_before_settings;
+                reset_colors_from_settings(&ctrl);
                 set_theme_everywhere(&ctrl, &w, prev);
                 w.set_settings_theme_index(if prev { 1 } else { 0 });
                 let font_prev = ctrl.borrow().font_index_before_settings;
@@ -451,6 +766,50 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
         window.on_theme_changed(move |idx| {
             if let Some(w) = h.upgrade() {
                 set_theme_everywhere(&ctrl, &w, idx != 0);
+                refresh_highlight_rows(&ctrl, idx != 0);
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_highlight_hex_edited(move |i, text| {
+            if let Some(w) = h.upgrade() {
+                let dark = w.get_settings_theme_index() != 0;
+                let ok = ctrl.borrow_mut().colors[dark as usize].set(i as usize, text.as_str());
+                if ok {
+                    // Update only this row's swatch so the field being typed
+                    // in keeps its focus and caret.
+                    let model = ctrl.borrow().hl_model.clone();
+                    if let Some(mut row) = model.row_data(i as usize) {
+                        let [r, g, b] = colors::parse_hex(text.as_str()).unwrap_or([0, 0, 0]);
+                        row.color = slint::Color::from_rgb_u8(r, g, b);
+                        model.set_row_data(i as usize, row);
+                    }
+                    apply_highlight_colors(&ctrl, &w);
+                }
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_highlight_picked(move |i, hex| {
+            if let Some(w) = h.upgrade() {
+                let dark = w.get_settings_theme_index() != 0;
+                if ctrl.borrow_mut().colors[dark as usize].set(i as usize, hex.as_str()) {
+                    refresh_highlight_rows(&ctrl, dark);
+                    apply_highlight_colors(&ctrl, &w);
+                }
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_highlight_reset(move || {
+            if let Some(w) = h.upgrade() {
+                let dark = w.get_settings_theme_index() != 0;
+                ctrl.borrow_mut().colors[dark as usize] = HighlightColors::defaults(dark);
+                refresh_highlight_rows(&ctrl, dark);
+                apply_highlight_colors(&ctrl, &w);
             }
         });
     }
@@ -469,25 +828,261 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
 // Compare
 // ---------------------------------------------------------------------------
 
-fn compare_options(w: &MainWindow) -> CompareOptions {
-    let exclude: Vec<String> = w
-        .get_exclude_patterns()
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+/// The saved filter currently selected, if any.
+fn active_filter(ctrl: &Ctrl) -> Option<NamedFilter> {
+    let c = ctrl.borrow();
+    let name = &c.settings.active_filter;
+    if name.is_empty() {
+        return None;
+    }
+    c.settings.filters.iter().find(|f| &f.name == name).cloned()
+}
+
+fn compare_options(ctrl: &Ctrl, w: &MainWindow) -> CompareOptions {
     CompareOptions {
         mode: match w.get_mode_index() {
             1 => CompareMode::Hash,
             2 => CompareMode::Bytes,
             _ => CompareMode::Metadata,
         },
-        filter: Filter {
-            include: Vec::new(),
-            exclude,
-            show_hidden: w.get_show_hidden(),
-        },
+        filter: effective_filter(active_filter(ctrl)),
         ..Default::default()
+    }
+}
+
+/// The rules a comparison runs with. With no filter (None) nothing is
+/// included or excluded by pattern and hidden items stay hidden; with a filter
+/// they are shown only if that filter's "Show hidden files" box is set.
+fn effective_filter(active: Option<NamedFilter>) -> Filter {
+    active.map(|f| f.filter).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Named filters
+// ---------------------------------------------------------------------------
+
+/// Push the saved filter names and the active one into the toolbar menu. An
+/// active name that no longer exists is cleared.
+fn refresh_filter_ui(ctrl: &Ctrl, w: &MainWindow) {
+    {
+        let mut c = ctrl.borrow_mut();
+        let known = c
+            .settings
+            .filters
+            .iter()
+            .any(|f| f.name == c.settings.active_filter);
+        if !known {
+            c.settings.active_filter.clear();
+        }
+    }
+    let c = ctrl.borrow();
+    let names: Vec<SharedString> = filters::sorted_names(&c.settings.filters)
+        .into_iter()
+        .map(SharedString::from)
+        .collect();
+    w.set_filter_names(ModelRc::new(VecModel::from(names)));
+    w.set_active_filter(SharedString::from(c.settings.active_filter.clone()));
+}
+
+/// A filter change takes effect right away.
+fn rerun_after_filter_change(ctrl: &Ctrl, w: &MainWindow) {
+    refresh_compare(ctrl, w, false);
+}
+
+/// Whether a refresh should run for these paths: both sides are filled in,
+/// and a pair of plain files is only compared when the user asked for it
+/// (a filter change must not pop open another diff window).
+fn refresh_wanted(left: &str, right: &str, from_user: bool) -> bool {
+    let (l, r) = (clean_path(left), clean_path(right));
+    if l.as_os_str().is_empty() || r.as_os_str().is_empty() {
+        return false;
+    }
+    from_user || !(l.is_file() && r.is_file())
+}
+
+/// Re-run the comparison for the paths in the window. If one is already
+/// running it is cancelled and the new one starts as soon as it stops.
+fn refresh_compare(ctrl: &Ctrl, w: &MainWindow, from_user: bool) {
+    if w.get_sync_running()
+        || !refresh_wanted(
+            w.get_left_path().as_str(),
+            w.get_right_path().as_str(),
+            from_user,
+        )
+    {
+        return;
+    }
+    if w.get_busy() {
+        let mut c = ctrl.borrow_mut();
+        c.refresh_queued = true;
+        c.queued_from_user |= from_user;
+        if let Some(t) = &c.cancel {
+            t.cancel();
+        }
+        return;
+    }
+    start_compare_run(ctrl, w, from_user);
+}
+
+fn select_filter(ctrl: &Ctrl, w: &MainWindow, index: i32) {
+    let name = if index < 0 {
+        String::new()
+    } else {
+        let names = filters::sorted_names(&ctrl.borrow().settings.filters);
+        match names.get(index as usize) {
+            Some(n) => n.clone(),
+            None => return,
+        }
+    };
+    {
+        let mut c = ctrl.borrow_mut();
+        c.settings.active_filter = name.clone();
+        let _ = c.settings.save();
+    }
+    refresh_filter_ui(ctrl, w);
+    w.set_status(SharedString::from(if name.is_empty() {
+        "Filter: None".to_string()
+    } else {
+        format!("Filter: {name}")
+    }));
+    rerun_after_filter_change(ctrl, w);
+}
+
+/// Open the filter editor to add a filter (`editing` None) or edit one.
+fn open_filter_dialog(ctrl: &Ctrl, w: &MainWindow, editing: Option<String>) {
+    let existing = editing.as_ref().and_then(|name| {
+        ctrl.borrow()
+            .settings
+            .filters
+            .iter()
+            .find(|f| &f.name == name)
+            .cloned()
+    });
+    let f = existing.clone().unwrap_or_default();
+    w.set_fe_title(SharedString::from(if existing.is_some() {
+        "Edit Filter"
+    } else {
+        "Add Filter"
+    }));
+    w.set_fe_name(SharedString::from(f.name.clone()));
+    w.set_fe_include_files(SharedString::from(filters::join_patterns(
+        &f.filter.include_files,
+    )));
+    w.set_fe_exclude_files(SharedString::from(filters::join_patterns(
+        &f.filter.exclude_files,
+    )));
+    w.set_fe_include_folders(SharedString::from(filters::join_patterns(
+        &f.filter.include_folders,
+    )));
+    w.set_fe_exclude_folders(SharedString::from(filters::join_patterns(
+        &f.filter.exclude_folders,
+    )));
+    w.set_fe_show_hidden(f.filter.show_hidden);
+    w.set_fe_error(SharedString::new());
+    w.set_fe_can_delete(existing.is_some());
+    w.set_fe_confirm_delete(false);
+    ctrl.borrow_mut().filter_editing = existing.map(|f| f.name);
+    w.set_show_filter_edit(true);
+}
+
+fn save_filter_dialog(ctrl: &Ctrl, w: &MainWindow) {
+    let editing = ctrl.borrow().filter_editing.clone();
+    let name = match filters::validate_name(
+        w.get_fe_name().as_str(),
+        editing.as_deref(),
+        &ctrl.borrow().settings.filters,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            w.set_fe_error(SharedString::from(e));
+            return;
+        }
+    };
+    let filter = Filter {
+        include_files: filters::parse_patterns(w.get_fe_include_files().as_str()),
+        exclude_files: filters::parse_patterns(w.get_fe_exclude_files().as_str()),
+        include_folders: filters::parse_patterns(w.get_fe_include_folders().as_str()),
+        exclude_folders: filters::parse_patterns(w.get_fe_exclude_folders().as_str()),
+        show_hidden: w.get_fe_show_hidden(),
+    };
+    if let Err(e) = filter.compile() {
+        w.set_fe_error(SharedString::from(e.to_string()));
+        return;
+    }
+    let result = {
+        let mut c = ctrl.borrow_mut();
+        filters::upsert(
+            &mut c.settings.filters,
+            editing.as_deref(),
+            NamedFilter {
+                name: name.clone(),
+                filter,
+            },
+        );
+        c.settings.active_filter = name.clone();
+        c.filter_editing = None;
+        c.settings.save()
+    };
+    w.set_show_filter_edit(false);
+    refresh_filter_ui(ctrl, w);
+    w.set_status(SharedString::from(match result {
+        Ok(()) => format!("Filter: {name}"),
+        Err(e) => format!("Filter applied, but saving failed: {e}"),
+    }));
+    rerun_after_filter_change(ctrl, w);
+}
+
+fn delete_filter_dialog(ctrl: &Ctrl, w: &MainWindow) {
+    let editing = ctrl.borrow().filter_editing.clone();
+    if let Some(name) = editing {
+        let mut c = ctrl.borrow_mut();
+        c.settings.filters.retain(|f| f.name != name);
+        if c.settings.active_filter == name {
+            c.settings.active_filter.clear();
+        }
+        c.filter_editing = None;
+        let _ = c.settings.save();
+    }
+    w.set_show_filter_edit(false);
+    refresh_filter_ui(ctrl, w);
+    w.set_status(SharedString::from("Filter deleted."));
+    rerun_after_filter_change(ctrl, w);
+}
+
+/// The folder that holds `path`, or None for a blank path or a filesystem root.
+fn parent_dir(path: &str) -> Option<String> {
+    let p = clean_path(path);
+    if p.as_os_str().is_empty() {
+        return None;
+    }
+    let parent = p.parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    Some(parent.to_string_lossy().into_owned())
+}
+
+/// Move one or both sides up to their parent folder.
+fn go_up(ctrl: &Ctrl, w: &MainWindow, left: bool, right: bool) {
+    let mut moved = 0;
+    if left {
+        if let Some(p) = parent_dir(w.get_left_path().as_str()) {
+            w.set_left_path(SharedString::from(p));
+            moved += 1;
+        }
+    }
+    if right {
+        if let Some(p) = parent_dir(w.get_right_path().as_str()) {
+            w.set_right_path(SharedString::from(p));
+            moved += 1;
+        }
+    }
+    if moved == 0 {
+        w.set_status(SharedString::from(
+            "Already at the top: there is no parent folder.",
+        ));
+    } else {
+        refresh_compare(ctrl, w, true);
     }
 }
 
@@ -504,7 +1099,60 @@ fn clean_path(s: &str) -> PathBuf {
     PathBuf::from(t)
 }
 
-fn start_compare_run(ctrl: &Ctrl, w: &MainWindow) {
+/// Open another compare window. Each window is its own instance of the app,
+/// with its own folders, results and filter, so they cannot interfere.
+fn open_new_window() -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    #[cfg(target_os = "macos")]
+    {
+        // Inside an app bundle, ask the system for a second instance so it gets
+        // a proper Dock entry. Running from a build folder falls through.
+        if let Some(bundle) = exe
+            .ancestors()
+            .find(|p| p.extension().is_some_and(|e| e == "app"))
+        {
+            return std::process::Command::new("open")
+                .arg("-n")
+                .arg(bundle)
+                .args(["--args", NEW_WINDOW_ARG])
+                .spawn()
+                .map(|_| ());
+        }
+    }
+    std::process::Command::new(exe)
+        .arg(NEW_WINDOW_ARG)
+        .spawn()
+        .map(|_| ())
+}
+
+/// Count a press of Compare or Synchronize; true when the splash is due.
+fn count_use(ctrl: &Ctrl) -> bool {
+    let mut c = ctrl.borrow_mut();
+    let due = c.settings.register_use(NAG_EVERY);
+    let _ = c.settings.save();
+    due
+}
+
+/// Show the donation splash; it hides itself after 20 seconds.
+fn show_nag(ctrl: &Ctrl, w: &MainWindow) {
+    w.set_show_splash(true);
+    let weak = w.as_weak();
+    ctrl.borrow().splash_timer.start(
+        slint::TimerMode::SingleShot,
+        Duration::from_secs(20),
+        move || {
+            if let Some(w) = weak.upgrade() {
+                w.set_show_splash(false);
+            }
+        },
+    );
+}
+
+/// Run the comparison of the two paths in the window. `from_user` is true when
+/// the paths came from the user (typed, browsed, dropped or picked from
+/// Recents) and false for command-line arguments and the refresh after a sync;
+/// only user comparisons are added to Recents.
+fn start_compare_run(ctrl: &Ctrl, w: &MainWindow, from_user: bool) {
     if w.get_busy() {
         return;
     }
@@ -514,23 +1162,22 @@ fn start_compare_run(ctrl: &Ctrl, w: &MainWindow) {
         w.set_status(SharedString::from("Choose a left and a right folder."));
         return;
     }
+    if from_user && left.exists() && right.exists() {
+        {
+            let mut c = ctrl.borrow_mut();
+            c.settings
+                .remember(&left.to_string_lossy(), &right.to_string_lossy());
+            c.settings.compare_mode = Settings::mode_from_index(w.get_mode_index());
+            let _ = c.settings.save();
+        }
+        refresh_recents(ctrl, w);
+    }
     // Two files go straight to the text diff.
     if left.is_file() && right.is_file() {
         open_text_diff(ctrl, w, &left, &right);
         return;
     }
-    let opts = compare_options(w);
-
-    // Remember the session.
-    {
-        let mut c = ctrl.borrow_mut();
-        c.settings
-            .remember(&left.to_string_lossy(), &right.to_string_lossy());
-        c.settings.exclude_patterns = w.get_exclude_patterns().to_string();
-        c.settings.compare_mode = Settings::mode_from_index(w.get_mode_index());
-        c.settings.show_hidden = w.get_show_hidden();
-        let _ = c.settings.save();
-    }
+    let opts = compare_options(ctrl, w);
 
     let cancel = CancelToken::new();
     let tx = {
@@ -555,7 +1202,18 @@ fn start_compare_run(ctrl: &Ctrl, w: &MainWindow) {
 
 fn on_compare_done(ctrl: &Ctrl, w: &MainWindow, r: Result<DiffResult, String>) {
     w.set_busy(false);
-    ctrl.borrow_mut().cancel = None;
+    let queued = {
+        let mut c = ctrl.borrow_mut();
+        c.cancel = None;
+        let q = std::mem::take(&mut c.refresh_queued);
+        let from_user = std::mem::take(&mut c.queued_from_user);
+        q.then_some(from_user)
+    };
+    if let Some(from_user) = queued {
+        // The paths or filter changed while this ran; its result is stale.
+        start_compare_run(ctrl, w, from_user);
+        return;
+    }
     match r {
         Ok(res) => {
             let c = res.counts();
@@ -578,8 +1236,21 @@ fn on_compare_done(ctrl: &Ctrl, w: &MainWindow, r: Result<DiffResult, String>) {
             }
             w.set_summary(SharedString::from(summary));
             let mut cm = ctrl.borrow_mut();
+            // A refresh of the same folders (after a copy, a rename, a filter
+            // change, a swap…) keeps the folders the user has open. Showing
+            // different folders starts closed again.
+            let same_folders = cm
+                .result
+                .as_ref()
+                .is_some_and(|prev| same_roots(prev, &res));
+            let keep_open = std::mem::take(&mut cm.keep_open_once) || same_folders;
             cm.result = Some(Arc::new(res));
-            cm.collapsed.clear();
+            if !keep_open {
+                cm.collapsed.clear();
+                cm.expanded.clear();
+            }
+            cm.selection.clear();
+            cm.pick = None;
             drop(cm);
             w.set_selected_row(-1);
             rebuild_rows(ctrl, w);
@@ -618,9 +1289,18 @@ fn passes_filter(status: Status, filter: i32) -> bool {
 /// Recompute the visible rows from the comparison, the filter and the
 /// collapsed folders.
 fn rebuild_rows(ctrl: &Ctrl, w: &MainWindow) {
-    let (result, collapsed) = {
+    let side_by_side = w.get_view_mode() == 1;
+    let (result, collapsed, expanded) = {
         let c = ctrl.borrow();
-        (c.result.clone(), c.collapsed.clone())
+        (c.result.clone(), c.collapsed.clone(), c.expanded.clone())
+    };
+    // Unified starts fully open; Side-by-Side starts fully closed.
+    let is_closed = |p: &Path| {
+        if side_by_side {
+            !expanded.contains(p)
+        } else {
+            collapsed.contains(p)
+        }
     };
     let Some(result) = result else {
         w.set_rows(ModelRc::new(VecModel::<FolderRow>::default()));
@@ -649,7 +1329,7 @@ fn rebuild_rows(ctrl: &Ctrl, w: &MainWindow) {
             .rel
             .ancestors()
             .skip(1)
-            .any(|a| !a.as_os_str().is_empty() && collapsed.contains(a));
+            .any(|a| !a.as_os_str().is_empty() && is_closed(a));
         if hidden_by_collapse {
             continue;
         }
@@ -684,7 +1364,7 @@ fn rebuild_rows(ctrl: &Ctrl, w: &MainWindow) {
             ),
             depth: e.rel.components().count() as i32 - 1,
             is_dir: e.is_dir(),
-            expanded: !collapsed.contains(e.rel.as_path()),
+            expanded: !is_closed(e.rel.as_path()),
             status: SharedString::from(label),
             kind,
             newer: match e.newer {
@@ -696,26 +1376,153 @@ fn rebuild_rows(ctrl: &Ctrl, w: &MainWindow) {
             left_time: SharedString::from(lt),
             right_size: SharedString::from(rs),
             right_time: SharedString::from(rt),
+            has_left: e.left.is_some(),
+            has_right: e.right.is_some(),
+            left_dir: matches!(&e.left, Some(m) if m.kind == EntryKind::Dir),
+            right_dir: matches!(&e.right, Some(m) if m.kind == EntryKind::Dir),
+            sel_left: 0,
+            sel_right: 0,
         });
     }
-    ctrl.borrow_mut().visible = visible;
+    // Selected items that are no longer visible are dropped, then each row
+    // gets its selection state.
+    {
+        let mut c = ctrl.borrow_mut();
+        let refs = row_refs(&result, &visible);
+        c.selection.prune_to_visible(&refs);
+        for (row, &idx) in rows.iter_mut().zip(&visible) {
+            let rel = &result.entries[idx].rel;
+            row.sel_left = c.selection.state(selection::LEFT, rel);
+            row.sel_right = c.selection.state(selection::RIGHT, rel);
+        }
+        c.visible = visible;
+    }
     w.set_selected_row(-1);
-    w.set_rows(ModelRc::new(VecModel::from(rows)));
+    let model = Rc::new(VecModel::from(rows));
+    ctrl.borrow_mut().rows_model = model.clone();
+    w.set_rows(ModelRc::from(model));
 }
 
-fn toggle_dir(ctrl: &Ctrl, w: &MainWindow, row: i32) {
-    let rel = {
+fn row_refs<'a>(result: &'a DiffResult, visible: &[usize]) -> Vec<RowRef<'a>> {
+    visible
+        .iter()
+        .map(|&i| {
+            let e = &result.entries[i];
+            RowRef {
+                rel: e.rel.as_path(),
+                exists: [e.left.is_some(), e.right.is_some()],
+            }
+        })
+        .collect()
+}
+
+/// Push the current selection state into the rows that changed.
+fn refresh_selection_flags(ctrl: &Ctrl) {
+    let c = ctrl.borrow();
+    let Some(result) = &c.result else { return };
+    for (i, &idx) in c.visible.iter().enumerate() {
+        let rel = &result.entries[idx].rel;
+        let (l, r) = (
+            c.selection.state(selection::LEFT, rel),
+            c.selection.state(selection::RIGHT, rel),
+        );
+        if let Some(mut row) = c.rows_model.row_data(i) {
+            if row.sel_left != l || row.sel_right != r {
+                row.sel_left = l;
+                row.sel_right = r;
+                c.rows_model.set_row_data(i, row);
+            }
+        }
+    }
+}
+
+/// Whether two results show the same two folders (in either order).
+fn same_roots(a: &DiffResult, b: &DiffResult) -> bool {
+    (a.left_root == b.left_root && a.right_root == b.right_root)
+        || (a.left_root == b.right_root && a.right_root == b.left_root)
+}
+
+/// After a folder becomes the new base, keep the entries inside it (relative to
+/// the new base) and drop the rest.
+fn rebase_paths(set: &mut HashSet<PathBuf>, base: &Path) {
+    *set = set
+        .drain()
+        .filter_map(|p| {
+            p.strip_prefix(base)
+                .ok()
+                .filter(|rest| !rest.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        })
+        .collect();
+}
+
+/// After a rename, entries at or below the old path move to the new path.
+fn rename_paths(set: &mut HashSet<PathBuf>, from: &Path, to: &Path) {
+    *set = set
+        .drain()
+        .map(|p| match p.strip_prefix(from) {
+            Ok(rest) => to.join(rest),
+            Err(_) => p,
+        })
+        .collect();
+}
+
+/// Open or close a folder in a view's state set. `holds_expanded` says what
+/// the set records: the open folders (Side-by-Side) or the closed ones
+/// (Unified). With `all`, every folder in `descendants` follows the clicked
+/// folder: if it was open they all close, otherwise they all open.
+fn toggle_folder_state(
+    set: &mut HashSet<PathBuf>,
+    holds_expanded: bool,
+    rel: &Path,
+    descendants: &[PathBuf],
+    all: bool,
+) {
+    let open = set.contains(rel) == holds_expanded;
+    let make_open = !open;
+    let apply = |set: &mut HashSet<PathBuf>, p: &Path| {
+        // The set holds this folder when (open and tracking open) or
+        // (closed and tracking closed).
+        if make_open == holds_expanded {
+            set.insert(p.to_path_buf());
+        } else {
+            set.remove(p);
+        }
+    };
+    apply(set, rel);
+    if all {
+        for d in descendants {
+            apply(set, d);
+        }
+    }
+}
+
+fn toggle_dir(ctrl: &Ctrl, w: &MainWindow, row: i32, all: bool) {
+    let (rel, descendants) = {
         let c = ctrl.borrow();
         let Some(result) = &c.result else { return };
         let Some(&idx) = c.visible.get(row as usize) else {
             return;
         };
-        result.entries[idx].rel.clone()
+        let rel = result.entries[idx].rel.clone();
+        let descendants: Vec<PathBuf> = if all {
+            result
+                .entries
+                .iter()
+                .filter(|e| e.is_dir() && e.rel != rel && e.rel.starts_with(&rel))
+                .map(|e| e.rel.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (rel, descendants)
     };
     {
         let mut c = ctrl.borrow_mut();
-        if !c.collapsed.remove(&rel) {
-            c.collapsed.insert(rel);
+        if w.get_view_mode() == 1 {
+            toggle_folder_state(&mut c.expanded, true, &rel, &descendants, all);
+        } else {
+            toggle_folder_state(&mut c.collapsed, false, &rel, &descendants, all);
         }
     }
     rebuild_rows(ctrl, w);
@@ -732,7 +1539,7 @@ fn row_activated(ctrl: &Ctrl, w: &MainWindow, row: i32) {
         (e, result.left_root.clone(), result.right_root.clone())
     };
     if entry.is_dir() {
-        toggle_dir(ctrl, w, row);
+        toggle_dir(ctrl, w, row, false);
         return;
     }
     let is_file = |m: &Option<Meta>| m.as_ref().map(|m| m.kind == EntryKind::File);
@@ -841,6 +1648,11 @@ fn show_diff_window(
         }
     };
     win.set_theme_dark(main.get_theme_dark());
+    {
+        let dark = main.get_theme_dark();
+        let pal = colors::palette(&ctrl.borrow().colors[dark as usize], dark);
+        push_palette(&win.global::<Theme>(), &pal);
+    }
     win.set_base_font_size(main.get_base_font_size());
     win.set_window_icon(main.get_window_icon());
     win.set_mono(SharedString::from(mono_font()));
@@ -1214,6 +2026,624 @@ fn mono_font() -> &'static str {
 // Sync
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Selection, right-click menu and actions on selected items
+// ---------------------------------------------------------------------------
+
+fn entry_of<'a>(result: &'a DiffResult, rel: &Path) -> Option<&'a comparecaracal_core::DiffEntry> {
+    result
+        .entries
+        .binary_search_by(|e| e.rel.as_path().cmp(rel))
+        .ok()
+        .map(|i| &result.entries[i])
+}
+
+fn core_side(side: usize) -> Side {
+    if side == selection::LEFT {
+        Side::Left
+    } else {
+        Side::Right
+    }
+}
+
+fn side_title(side: usize) -> &'static str {
+    if side == selection::LEFT {
+        "Left"
+    } else {
+        "Right"
+    }
+}
+
+fn root_of(result: &DiffResult, side: usize) -> &Path {
+    if side == selection::LEFT {
+        &result.left_root
+    } else {
+        &result.right_root
+    }
+}
+
+fn snapshot(ctrl: &Ctrl) -> Option<(Arc<DiffResult>, Vec<usize>)> {
+    let c = ctrl.borrow();
+    c.result.clone().map(|r| (r, c.visible.clone()))
+}
+
+/// The active list and its selected items, if any.
+fn selected_items(ctrl: &Ctrl) -> Option<(Arc<DiffResult>, usize, Vec<PathBuf>)> {
+    let (result, visible) = snapshot(ctrl)?;
+    let (side, rels) = {
+        let c = ctrl.borrow();
+        let refs = row_refs(&result, &visible);
+        (c.selection.active, c.selection.active_items(&refs))
+    };
+    (!rels.is_empty()).then_some((result, side, rels))
+}
+
+fn cancel_pick(ctrl: &Ctrl, w: &MainWindow) {
+    ctrl.borrow_mut().pick = None;
+    w.set_pick_banner(SharedString::new());
+}
+
+fn on_row_clicked(ctrl: &Ctrl, w: &MainWindow, row: i32, side: i32, shift: bool, toggle: bool) {
+    let (row, side) = (row as usize, side as usize);
+    let pick = ctrl.borrow().pick.clone();
+    if let Some((pside, prel)) = pick {
+        finish_pick(ctrl, w, pside, prel, side, row);
+        return;
+    }
+    let Some((result, visible)) = snapshot(ctrl) else {
+        return;
+    };
+    {
+        let refs = row_refs(&result, &visible);
+        ctrl.borrow_mut()
+            .selection
+            .click(side, row, &refs, shift, toggle);
+    }
+    refresh_selection_flags(ctrl);
+}
+
+fn on_row_context(ctrl: &Ctrl, w: &MainWindow, row: i32, side: i32) {
+    let (row, side) = (row as usize, side as usize);
+    let Some((result, visible)) = snapshot(ctrl) else {
+        w.set_ctx_items(ModelRc::default());
+        return;
+    };
+    // (A separate statement: holding `borrow()` across `borrow_mut()` panics.)
+    let picking = ctrl.borrow().pick.is_some();
+    let show = !picking && {
+        let refs = row_refs(&result, &visible);
+        ctrl.borrow_mut().selection.context_click(side, row, &refs)
+    };
+    refresh_selection_flags(ctrl);
+    let specs = if show {
+        let rels = selected_items(ctrl).map(|(_, _, r)| r).unwrap_or_default();
+        selection::context_menu(side, &sel_items(&result, &rels, side))
+    } else {
+        Vec::new()
+    };
+    let height: f32 = specs
+        .iter()
+        .map(|m| if m.separator { 9.0 } else { 28.0 })
+        .sum();
+    let items: Vec<CtxItem> = specs
+        .into_iter()
+        .map(|m| CtxItem {
+            id: SharedString::from(m.id),
+            text: SharedString::from(m.label),
+            enabled: m.enabled,
+            separator: m.separator,
+        })
+        .collect();
+    w.set_ctx_height(height);
+    w.set_ctx_items(ModelRc::new(VecModel::from(items)));
+}
+
+fn sel_items(result: &DiffResult, rels: &[PathBuf], side: usize) -> Vec<SelItem> {
+    rels.iter()
+        .filter_map(|r| entry_of(result, r))
+        .filter_map(|e| {
+            let (here, other) = if side == selection::LEFT {
+                (&e.left, &e.right)
+            } else {
+                (&e.right, &e.left)
+            };
+            Some(SelItem {
+                here: here.as_ref()?.kind,
+                other: other.as_ref().map(|m| m.kind),
+            })
+        })
+        .collect()
+}
+
+fn on_ctx_action(ctrl: &Ctrl, w: &MainWindow, id: &str) {
+    let Some((result, side, rels)) = selected_items(ctrl) else {
+        return;
+    };
+    let first = rels[0].clone();
+    match id {
+        "base" | "base-both" => {
+            let (left, right) = base_paths(
+                &result.left_root,
+                &result.right_root,
+                side,
+                &first,
+                id == "base-both",
+            );
+            {
+                // Folders open inside the new base stay open.
+                let mut c = ctrl.borrow_mut();
+                rebase_paths(&mut c.expanded, &first);
+                rebase_paths(&mut c.collapsed, &first);
+                c.keep_open_once = true;
+            }
+            let show = |p: &Path| SharedString::from(p.to_string_lossy().into_owned());
+            if let Some(p) = &left {
+                w.set_left_path(show(p));
+            }
+            if let Some(p) = &right {
+                w.set_right_path(show(p));
+            }
+            // Same refresh as Browse: compare now and record it in Recents.
+            refresh_compare(ctrl, w, true);
+        }
+        "copy" => start_transfer(ctrl, w, side, rels, false),
+        "move" => start_transfer(ctrl, w, side, rels, true),
+        "delete" => {
+            let (message, ok) = {
+                let trash = ctrl.borrow().settings.use_trash;
+                let names: Vec<String> = rels
+                    .iter()
+                    .take(5)
+                    .map(|r| r.display().to_string())
+                    .collect();
+                let more = rels.len().saturating_sub(5);
+                let mut list = names.join("\n");
+                if more > 0 {
+                    list.push_str(&format!("\n…and {more} more"));
+                }
+                let how = if trash {
+                    "They will be moved to the Trash."
+                } else {
+                    "They will be deleted permanently. This cannot be undone."
+                };
+                (
+                    format!(
+                        "From the {} side:\n{list}\n\n{how}",
+                        side_title(side).to_lowercase()
+                    ),
+                    if trash { "Move to Trash" } else { "Delete" },
+                )
+            };
+            let title = if rels.len() == 1 {
+                "Delete this item?".to_string()
+            } else {
+                format!("Delete {} items?", rels.len())
+            };
+            ask_confirm(
+                ctrl,
+                w,
+                &title,
+                &message,
+                ok,
+                Pending::Delete { side, rels },
+            );
+        }
+        "rename" => {
+            if rels.len() != 1 {
+                return;
+            }
+            let name = first
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            ctrl.borrow_mut().rename_target = Some((side, first.clone()));
+            w.set_rename_title(SharedString::from(format!(
+                "{} side: {}",
+                side_title(side),
+                first.display()
+            )));
+            w.set_rename_text(SharedString::from(name));
+            w.set_rename_error(SharedString::new());
+            w.set_show_rename(true);
+        }
+        "show-os" => {
+            if rels.len() != 1 {
+                return;
+            }
+            let path = root_of(&result, side).join(&first);
+            if let Err(e) = show_in_os(&path) {
+                w.set_status(SharedString::from(format!(
+                    "Could not open the folder: {e}"
+                )));
+            }
+        }
+        "compare-other" => compare_items(ctrl, w, &first, &first),
+        "compare-pick" => {
+            let other = 1 - side;
+            ctrl.borrow_mut().pick = Some((side, first.clone()));
+            w.set_pick_banner(SharedString::from(format!(
+                "Select an item in the {} list to compare with \"{}\".",
+                side_title(other).to_lowercase(),
+                first.display()
+            )));
+        }
+        _ => {}
+    }
+}
+
+/// The new folder paths for "Set as Base" (`both` false: only the side the
+/// item is on) and "Set Both as Base" (both sides, same relative folder).
+fn base_paths(
+    left_root: &Path,
+    right_root: &Path,
+    side: usize,
+    rel: &Path,
+    both: bool,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let left = left_root.join(rel);
+    let right = right_root.join(rel);
+    if both {
+        (Some(left), Some(right))
+    } else if side == selection::LEFT {
+        (Some(left), None)
+    } else {
+        (None, Some(right))
+    }
+}
+
+/// Show an item in the system file manager: the folder that contains it opens
+/// with the item selected (Finder and Explorer). Linux file managers have no
+/// common way to select, so there the containing folder opens.
+fn show_in_os(path: &Path) -> std::io::Result<()> {
+    use std::process::Command;
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg("-R").arg(path).spawn().map(|_| ())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Explorer wants the path and the switch as one argument.
+        Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let folder = path.parent().unwrap_or(path);
+        Command::new("xdg-open").arg(folder).spawn().map(|_| ())
+    }
+}
+
+/// Second click of "Compare to…".
+fn finish_pick(ctrl: &Ctrl, w: &MainWindow, pside: usize, prel: PathBuf, side: usize, row: usize) {
+    if side == pside {
+        w.set_status(SharedString::from(format!(
+            "Choose the item to compare with in the {} list.",
+            side_title(1 - pside).to_lowercase()
+        )));
+        return;
+    }
+    let Some((result, visible)) = snapshot(ctrl) else {
+        return;
+    };
+    let Some(&idx) = visible.get(row) else { return };
+    let entry = &result.entries[idx];
+    let exists = if side == selection::LEFT {
+        entry.left.is_some()
+    } else {
+        entry.right.is_some()
+    };
+    if !exists {
+        return;
+    }
+    let clicked = entry.rel.clone();
+    cancel_pick(ctrl, w);
+    if pside == selection::LEFT {
+        compare_items(ctrl, w, &prel, &clicked);
+    } else {
+        compare_items(ctrl, w, &clicked, &prel);
+    }
+}
+
+/// Compare the left item with the right item: two files open the diff, two
+/// folders become the new bases of the two sides.
+fn compare_items(ctrl: &Ctrl, w: &MainWindow, left_rel: &Path, right_rel: &Path) {
+    let Some((result, _)) = snapshot(ctrl) else {
+        return;
+    };
+    let (lp, rp) = (
+        result.left_root.join(left_rel),
+        result.right_root.join(right_rel),
+    );
+    if lp.is_dir() && rp.is_dir() {
+        w.set_left_path(SharedString::from(lp.to_string_lossy().into_owned()));
+        w.set_right_path(SharedString::from(rp.to_string_lossy().into_owned()));
+        refresh_compare(ctrl, w, true);
+    } else if lp.is_file() && rp.is_file() {
+        open_text_diff(ctrl, w, &lp, &rp);
+    } else {
+        w.set_status(SharedString::from(
+            "A file can only be compared with a file, and a folder with a folder.",
+        ));
+    }
+}
+
+fn ask_confirm(ctrl: &Ctrl, w: &MainWindow, title: &str, message: &str, ok: &str, p: Pending) {
+    ctrl.borrow_mut().pending = Some(p);
+    w.set_confirm_title(SharedString::from(title));
+    w.set_confirm_message(SharedString::from(message));
+    w.set_confirm_ok(SharedString::from(ok));
+    w.set_show_confirm(true);
+}
+
+/// Copy or move the items to the other side, asking first when that would
+/// replace files that already exist there.
+fn start_transfer(ctrl: &Ctrl, w: &MainWindow, side: usize, rels: Vec<PathBuf>, is_move: bool) {
+    let Some((result, _)) = snapshot(ctrl) else {
+        return;
+    };
+    let plan = match fileops::plan_copy(root_of(&result, side), core_side(side), &rels) {
+        Ok(p) => p,
+        Err(e) => {
+            w.set_status(SharedString::from(format!("Cannot copy: {e}")));
+            return;
+        }
+    };
+    let replaced = fileops::existing_targets(&plan, root_of(&result, 1 - side));
+    let verb = if is_move { "Move" } else { "Copy" };
+    if replaced == 0 {
+        run_transfer(ctrl, w, side, rels, is_move);
+        return;
+    }
+    let dest = side_title(1 - side).to_lowercase();
+    let pending = if is_move {
+        Pending::Move { side, rels }
+    } else {
+        Pending::Copy { side, rels }
+    };
+    ask_confirm(
+        ctrl,
+        w,
+        "Replace existing files?",
+        &format!(
+            "{replaced} file(s) in the {dest} folder will be replaced by the version being {}.",
+            if is_move { "moved" } else { "copied" }
+        ),
+        &format!("{verb} and Replace"),
+        pending,
+    );
+}
+
+fn op_summary(verb: &str, count: usize, dest: &str, report: &Report) -> String {
+    match report.failed.first() {
+        None => format!("{verb} {count} item(s) to the {dest}."),
+        Some((p, e)) => format!(
+            "{} action(s) failed while {}. First: {}: {e}",
+            report.failed.len(),
+            verb.to_lowercase(),
+            p.display()
+        ),
+    }
+}
+
+fn run_transfer(ctrl: &Ctrl, w: &MainWindow, side: usize, rels: Vec<PathBuf>, is_move: bool) {
+    let Some((result, _)) = snapshot(ctrl) else {
+        return;
+    };
+    if ctrl.borrow().op_running {
+        w.set_status(SharedString::from("Another operation is still running."));
+        return;
+    }
+    let tx = {
+        let mut c = ctrl.borrow_mut();
+        c.op_running = true;
+        c.tx.clone()
+    };
+    w.set_status(SharedString::from(if is_move {
+        "Moving…"
+    } else {
+        "Copying…"
+    }));
+    let (left, right) = (result.left_root.clone(), result.right_root.clone());
+    let dest = side_title(1 - side).to_lowercase();
+    std::thread::spawn(move || {
+        let cancel = CancelToken::new();
+        let count = rels.len();
+        let res = if is_move {
+            fileops::move_items(&left, &right, core_side(side), &rels, &cancel, &|_| {})
+        } else {
+            fileops::copy_items(&left, &right, core_side(side), &rels, &cancel, &|_| {})
+        };
+        let msg = match res {
+            Ok(rep) => op_summary(if is_move { "Moved" } else { "Copied" }, count, &dest, &rep),
+            Err(e) => format!("{} failed: {e}", if is_move { "Move" } else { "Copy" }),
+        };
+        let _ = tx.send(Msg::OpDone(msg));
+    });
+}
+
+fn run_delete(ctrl: &Ctrl, w: &MainWindow, side: usize, rels: Vec<PathBuf>) {
+    let Some((result, _)) = snapshot(ctrl) else {
+        return;
+    };
+    if ctrl.borrow().op_running {
+        w.set_status(SharedString::from("Another operation is still running."));
+        return;
+    }
+    let (tx, mode) = {
+        let mut c = ctrl.borrow_mut();
+        c.op_running = true;
+        (
+            c.tx.clone(),
+            if c.settings.use_trash {
+                DeleteMode::Trash
+            } else {
+                DeleteMode::Permanent
+            },
+        )
+    };
+    w.set_status(SharedString::from("Deleting…"));
+    let root = root_of(&result, side).to_path_buf();
+    std::thread::spawn(move || {
+        let failures = fileops::remove_items(&root, &rels, mode);
+        let msg = match failures.first() {
+            None => format!("Deleted {} item(s).", rels.len()),
+            Some((p, e)) => format!(
+                "{} item(s) could not be deleted. First: {}: {e}",
+                failures.len(),
+                p.display()
+            ),
+        };
+        let _ = tx.send(Msg::OpDone(msg));
+    });
+}
+
+fn on_op_done(ctrl: &Ctrl, w: &MainWindow, msg: String) {
+    ctrl.borrow_mut().op_running = false;
+    refresh_compare(ctrl, w, false);
+    // The refresh clears the status line; show the outcome after it.
+    w.set_status(SharedString::from(msg));
+}
+
+fn confirm_yes(ctrl: &Ctrl, w: &MainWindow) {
+    w.set_show_confirm(false);
+    // Take it first: the actions below borrow the controller themselves.
+    let pending = ctrl.borrow_mut().pending.take();
+    match pending {
+        Some(Pending::Copy { side, rels }) => run_transfer(ctrl, w, side, rels, false),
+        Some(Pending::Move { side, rels }) => run_transfer(ctrl, w, side, rels, true),
+        Some(Pending::Delete { side, rels }) => run_delete(ctrl, w, side, rels),
+        None => {}
+    }
+}
+
+fn rename_ok(ctrl: &Ctrl, w: &MainWindow) {
+    let Some((side, rel)) = ctrl.borrow().rename_target.clone() else {
+        return;
+    };
+    let Some((result, _)) = snapshot(ctrl) else {
+        return;
+    };
+    match fileops::rename_item(root_of(&result, side), &rel, w.get_rename_text().as_str()) {
+        Ok(new_rel) => {
+            {
+                let mut c = ctrl.borrow_mut();
+                c.rename_target = None;
+                rename_paths(&mut c.expanded, &rel, &new_rel);
+                rename_paths(&mut c.collapsed, &rel, &new_rel);
+            }
+            w.set_show_rename(false);
+            refresh_compare(ctrl, w, false);
+            w.set_status(SharedString::from(format!(
+                "Renamed to {}",
+                new_rel.display()
+            )));
+        }
+        Err(e) => w.set_rename_error(SharedString::from(e.to_string())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recents and drag-and-drop
+// ---------------------------------------------------------------------------
+
+/// Shorten a path for a menu: `~` for the home folder, and an ellipsis in the
+/// middle when it is longer than `max` characters.
+fn abbreviate_path(p: &str, max: usize) -> String {
+    let mut s = p.to_string();
+    if let Some(home) = dirs::home_dir() {
+        let home = home.to_string_lossy();
+        if !home.is_empty() && s.starts_with(home.as_ref()) {
+            s = format!("~{}", &s[home.len()..]);
+        }
+    }
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max || max < 8 {
+        return s;
+    }
+    let keep = max - 1;
+    let head = keep / 2;
+    let tail = keep - head;
+    let h: String = chars[..head].iter().collect();
+    let t: String = chars[chars.len() - tail..].iter().collect();
+    format!("{h}\u{2026}{t}")
+}
+
+fn recent_label(left: &str, right: &str) -> String {
+    format!(
+        "{}  \u{2194}  {}",
+        abbreviate_path(left, 40),
+        abbreviate_path(right, 40)
+    )
+}
+
+/// Push the saved recent comparisons into the File > Recents menu.
+fn refresh_recents(ctrl: &Ctrl, w: &MainWindow) {
+    let labels: Vec<String> = ctrl
+        .borrow()
+        .settings
+        .recent
+        .iter()
+        .map(|(l, r)| recent_label(l, r))
+        .collect();
+    #[cfg(target_os = "macos")]
+    crate::menu_macos::set_recents(&labels);
+    let model: Vec<SharedString> = labels.into_iter().map(SharedString::from).collect();
+    w.set_recent_labels(ModelRc::new(VecModel::from(model)));
+}
+
+/// Dropping a file or folder on a half of the window sets that side's path.
+/// Two items dropped together fill left then right.
+fn install_drag_and_drop(window: &MainWindow, ctrl: &Ctrl) {
+    use crate::dnd::{assign, Callbacks, Side};
+    let hover_weak = window.as_weak();
+    let drop_weak = window.as_weak();
+    let ctrl = ctrl.clone();
+    crate::dnd::install(
+        window,
+        Callbacks {
+            hover: Box::new(move |side| {
+                if let Some(w) = hover_weak.upgrade() {
+                    w.set_drop_hover(match side {
+                        None => 0,
+                        Some(Side::Left) => 1,
+                        Some(Side::Right) => 2,
+                    });
+                }
+            }),
+            dropped: Box::new(move |side, paths| {
+                let Some(w) = drop_weak.upgrade() else { return };
+                // Without a pointer position, fill an empty side first.
+                let side = side.unwrap_or(if w.get_left_path().trim().is_empty() {
+                    Side::Left
+                } else {
+                    Side::Right
+                });
+                let (l, r) = assign(&paths, side);
+                let show = |p: &Path| SharedString::from(p.to_string_lossy().into_owned());
+                if let Some(l) = &l {
+                    w.set_left_path(show(l));
+                }
+                if let Some(r) = &r {
+                    w.set_right_path(show(r));
+                }
+                let msg = match (&l, &r) {
+                    (Some(l), Some(_)) => format!(
+                        "Set left to {} and right from the second item.",
+                        l.display()
+                    ),
+                    (Some(l), None) => format!("Left set to {}", l.display()),
+                    (None, Some(r)) => format!("Right set to {}", r.display()),
+                    (None, None) => return,
+                };
+                w.set_status(SharedString::from(msg));
+                refresh_compare(&ctrl, &w, true);
+            }),
+        },
+    );
+}
+
 fn sync_mode_for(index: i32) -> SyncMode {
     match index {
         1 => SyncMode::Mirror { from: Side::Right },
@@ -1397,7 +2827,10 @@ fn on_sync_done(ctrl: &Ctrl, w: &MainWindow, r: Result<Report, String>) {
         }
     }
     // Show the new state of the folders.
-    start_compare_run(ctrl, w);
+    start_compare_run(ctrl, w, false);
+    if std::mem::take(&mut ctrl.borrow_mut().nag_after_sync) {
+        show_nag(ctrl, w);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1410,8 +2843,6 @@ fn apply_system_colors(w: &MainWindow) {
         let col = |c: crate::sys_colors::Rgb| {
             slint::Brush::SolidColor(slint::Color::from_rgb_u8(c.r, c.g, c.b))
         };
-        theme.set_sys_highlight(col(c.highlight));
-        theme.set_sys_highlight_text(col(c.highlight_text));
         theme.set_sys_accent(col(c.accent));
         theme.set_has_sys_colors(true);
     }
@@ -1432,6 +2863,72 @@ fn set_theme_everywhere(ctrl: &Ctrl, w: &MainWindow, dark: bool) {
     for (_, d) in &ctrl.borrow().diff_windows {
         d.set_theme_dark(dark);
     }
+    apply_highlight_colors(ctrl, w);
+}
+
+fn brush4(c: colors::Rgba) -> slint::Brush {
+    slint::Brush::SolidColor(slint::Color::from_argb_u8(c[3], c[0], c[1], c[2]))
+}
+
+fn brush3(c: colors::Rgb) -> slint::Brush {
+    slint::Brush::SolidColor(slint::Color::from_rgb_u8(c[0], c[1], c[2]))
+}
+
+/// Push a derived palette into one window's `Theme` global.
+fn push_palette(t: &Theme<'_>, p: &colors::Palette) {
+    t.set_row_bg_different(brush4(p.row_bg[0]));
+    t.set_row_bg_left(brush4(p.row_bg[1]));
+    t.set_row_bg_right(brush4(p.row_bg[2]));
+    t.set_row_bg_mismatch(brush4(p.row_bg[3]));
+    t.set_row_bg_error(brush4(p.row_bg[4]));
+    t.set_fg_different(brush3(p.fg[0]));
+    t.set_fg_left(brush3(p.fg[1]));
+    t.set_fg_right(brush3(p.fg[2]));
+    t.set_fg_mismatch(brush3(p.fg[3]));
+    t.set_fg_error(brush3(p.fg[4]));
+    t.set_line_bg_different(brush4(p.line_bg[0]));
+    t.set_line_bg_left(brush4(p.line_bg[1]));
+    t.set_line_bg_right(brush4(p.line_bg[2]));
+    t.set_diff_changed_strong(brush4(p.changed_text));
+    t.set_highlight(brush3(p.highlight));
+    t.set_highlight_text(brush3(p.highlight_text));
+}
+
+/// Apply the highlight colors for the current theme to every window.
+fn apply_highlight_colors(ctrl: &Ctrl, w: &MainWindow) {
+    let dark = w.get_theme_dark();
+    let pal = colors::palette(&ctrl.borrow().colors[dark as usize], dark);
+    push_palette(&w.global::<Theme>(), &pal);
+    for (_, d) in &ctrl.borrow().diff_windows {
+        push_palette(&d.global::<Theme>(), &pal);
+    }
+}
+
+/// Rebuild the Settings dialog's color rows for a theme.
+fn refresh_highlight_rows(ctrl: &Ctrl, dark: bool) {
+    let c = ctrl.borrow();
+    let set = &c.colors[dark as usize];
+    let rows: Vec<HlRow> = (0..colors::COUNT)
+        .map(|i| {
+            let hex = set.get(i);
+            let [r, g, b] = colors::parse_hex(hex).unwrap_or([128, 128, 128]);
+            HlRow {
+                label: SharedString::from(colors::LABELS[i]),
+                color: slint::Color::from_rgb_u8(r, g, b),
+                hex: SharedString::from(hex),
+            }
+        })
+        .collect();
+    c.hl_model.set_vec(rows);
+}
+
+/// Throw away unsaved color edits.
+fn reset_colors_from_settings(ctrl: &Ctrl) {
+    let mut c = ctrl.borrow_mut();
+    c.colors = [
+        c.settings.highlight_light.clone(),
+        c.settings.highlight_dark.clone(),
+    ];
 }
 
 fn sync_font_to_diff_windows(ctrl: &Ctrl, w: &MainWindow) {
@@ -1494,6 +2991,9 @@ fn open_settings_dialog(ctrl: &Ctrl, w: &MainWindow) {
     w.set_settings_theme_index(if dark { 1 } else { 0 });
     set_theme_everywhere(ctrl, w, dark);
     ctrl.borrow_mut().theme_before_settings = dark;
+    reset_colors_from_settings(ctrl);
+    refresh_highlight_rows(ctrl, dark);
+    apply_highlight_colors(ctrl, w);
     let font_idx = ctrl.borrow().settings.font_size_index();
     w.set_settings_font_index(font_idx);
     apply_font_index(w, font_idx);
@@ -1501,7 +3001,6 @@ fn open_settings_dialog(ctrl: &Ctrl, w: &MainWindow) {
     {
         let c = ctrl.borrow();
         w.set_settings_mode_index(c.settings.mode_index());
-        w.set_settings_show_hidden(c.settings.show_hidden);
         w.set_settings_use_trash(c.settings.use_trash);
     }
     w.set_show_settings(true);
@@ -1515,15 +3014,15 @@ fn settings_save(ctrl: &Ctrl, w: &MainWindow) {
         c.settings.theme = if dark { "Dark".into() } else { "Light".into() };
         c.settings.font_size = Settings::font_size_from_index(font_idx);
         c.settings.compare_mode = Settings::mode_from_index(w.get_settings_mode_index());
-        c.settings.show_hidden = w.get_settings_show_hidden();
         c.settings.use_trash = w.get_settings_use_trash();
+        c.settings.highlight_light = c.colors[0].clone();
+        c.settings.highlight_dark = c.colors[1].clone();
         c.settings.save()
     };
     apply_font_index(w, font_idx);
     sync_font_to_diff_windows(ctrl, w);
     // New defaults apply to the next comparison.
     w.set_mode_index(w.get_settings_mode_index());
-    w.set_show_hidden(w.get_settings_show_hidden());
     match result {
         Ok(()) => w.set_status(SharedString::from("Settings saved.")),
         Err(e) => w.set_status(SharedString::from(format!("Failed to save settings: {e}"))),
@@ -1629,9 +3128,869 @@ mod tests {
     }
 
     #[test]
+    fn long_paths_are_shortened_in_the_middle() {
+        let s = abbreviate_path(
+            "/a/very/long/path/that/keeps/going/and/going/to/some/file.txt",
+            24,
+        );
+        assert_eq!(s.chars().count(), 24);
+        assert!(s.contains('\u{2026}'));
+        assert!(s.starts_with("/a/very/") && s.ends_with("file.txt"));
+        assert_eq!(abbreviate_path("/short", 24), "/short");
+        if let Some(home) = dirs::home_dir() {
+            let p = format!("{}/docs", home.display());
+            assert_eq!(abbreviate_path(&p, 40), "~/docs");
+        }
+    }
+
+    #[test]
+    fn recent_labels_show_both_sides() {
+        assert_eq!(recent_label("/a", "/b"), "/a  \u{2194}  /b");
+    }
+
+    #[test]
+    fn folder_toggle_single_and_recursive() {
+        let a = Path::new("a");
+        let kids = vec![PathBuf::from("a/b"), PathBuf::from("a/b/c")];
+        // Side-by-Side: the set holds open folders; everything starts closed.
+        let mut open: HashSet<PathBuf> = HashSet::new();
+        toggle_folder_state(&mut open, true, a, &kids, false);
+        assert_eq!(open, HashSet::from([PathBuf::from("a")]));
+        toggle_folder_state(&mut open, true, a, &kids, true); // open -> close all
+        assert!(open.is_empty());
+        toggle_folder_state(&mut open, true, a, &kids, true); // closed -> open all
+        assert_eq!(open.len(), 3);
+        // Unified: the set holds closed folders; everything starts open.
+        let mut closed: HashSet<PathBuf> = HashSet::new();
+        toggle_folder_state(&mut closed, false, a, &kids, true); // open -> close all
+        assert_eq!(closed.len(), 3);
+        toggle_folder_state(&mut closed, false, a, &kids, true); // closed -> open all
+        assert!(closed.is_empty());
+        // A plain click leaves subfolders alone.
+        let mut closed = HashSet::from([PathBuf::from("a/b")]);
+        toggle_folder_state(&mut closed, false, a, &kids, false);
+        assert_eq!(
+            closed,
+            HashSet::from([PathBuf::from("a/b"), PathBuf::from("a")])
+        );
+    }
+
+    #[test]
+    fn parent_folders() {
+        assert_eq!(parent_dir("/a/b/c").as_deref(), Some("/a/b"));
+        assert_eq!(parent_dir("/a/b/c/").as_deref(), Some("/a/b"));
+        assert_eq!(parent_dir("  \"/a/b\" ").as_deref(), Some("/a"));
+        assert_eq!(parent_dir("/a").as_deref(), Some("/"));
+        assert_eq!(parent_dir("/"), None);
+        assert_eq!(parent_dir(""), None);
+        assert_eq!(parent_dir("   "), None);
+        assert_eq!(parent_dir("relative"), None);
+        assert_eq!(parent_dir("rel/leaf").as_deref(), Some("rel"));
+    }
+
+    #[test]
+    fn hidden_items_follow_the_active_filter_only() {
+        // None: hidden items stay hidden.
+        assert!(!effective_filter(None).show_hidden);
+        // A filter without the box set keeps them hidden.
+        let plain = NamedFilter {
+            name: "plain".into(),
+            filter: Filter::default(),
+        };
+        assert!(!effective_filter(Some(plain)).show_hidden);
+        // Only the filter's own checkbox reveals them.
+        let shown = NamedFilter {
+            name: "shown".into(),
+            filter: Filter {
+                show_hidden: true,
+                ..Default::default()
+            },
+        };
+        assert!(effective_filter(Some(shown)).show_hidden);
+    }
+
+    #[test]
+    fn refresh_needs_both_sides_and_skips_file_pairs_unless_asked() {
+        let dir = std::env::temp_dir().join(format!("cc-refresh-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+        std::fs::write(&a, "x").unwrap();
+        std::fs::write(&b, "y").unwrap();
+        let (a, b, d) = (
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+            dir.to_string_lossy().into_owned(),
+        );
+        // One side missing: nothing to compare yet.
+        assert!(!refresh_wanted(&d, "", true));
+        assert!(!refresh_wanted("  ", &d, false));
+        // Two folders refresh for any reason.
+        assert!(refresh_wanted(&d, &d, false));
+        assert!(refresh_wanted(&d, &d, true));
+        // Two files: only when the user asked (browse, drop, up), never for a
+        // filter change.
+        assert!(refresh_wanted(&a, &b, true));
+        assert!(!refresh_wanted(&a, &b, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_as_base_updates_the_right_paths() {
+        let (l, r) = (Path::new("/data/left"), Path::new("/data/right"));
+        let rel = Path::new("src/lib");
+        // From the left list: only the left path changes.
+        assert_eq!(
+            base_paths(l, r, selection::LEFT, rel, false),
+            (Some(PathBuf::from("/data/left/src/lib")), None)
+        );
+        // From the right list: only the right path changes.
+        assert_eq!(
+            base_paths(l, r, selection::RIGHT, rel, false),
+            (None, Some(PathBuf::from("/data/right/src/lib")))
+        );
+        // Both: each side moves into the same folder.
+        assert_eq!(
+            base_paths(l, r, selection::LEFT, rel, true),
+            (
+                Some(PathBuf::from("/data/left/src/lib")),
+                Some(PathBuf::from("/data/right/src/lib"))
+            )
+        );
+    }
+
+    #[test]
+    fn rebasing_keeps_only_what_is_inside_the_new_base() {
+        let mut set: HashSet<PathBuf> = ["a", "a/b", "a/b/c", "x/y", "ab"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        rebase_paths(&mut set, Path::new("a"));
+        let want: HashSet<PathBuf> = ["b", "b/c"].iter().map(PathBuf::from).collect();
+        assert_eq!(set, want);
+    }
+
+    #[test]
+    fn renaming_moves_open_folders_with_it() {
+        let mut set: HashSet<PathBuf> = ["a", "a/b", "other", "ab"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        rename_paths(&mut set, Path::new("a"), Path::new("z"));
+        let want: HashSet<PathBuf> = ["z", "z/b", "other", "ab"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(set, want);
+    }
+
+    #[test]
     fn sync_mode_indexes() {
         assert_eq!(sync_mode_for(0), SyncMode::Mirror { from: Side::Left });
         assert_eq!(sync_mode_for(3), SyncMode::Update { from: Side::Right });
         assert_eq!(sync_mode_for(4), SyncMode::TwoWay);
+    }
+}
+
+/// End-to-end tests of the selection, right-click menu and item actions. They
+/// build the real window on Slint's testing backend and drive the same
+/// callbacks the mouse does, then check what happened on disk.
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    use std::fs;
+
+    struct Harness {
+        w: MainWindow,
+        ctrl: Ctrl,
+        rx: Receiver<Msg>,
+        l: PathBuf,
+        r: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    fn put(root: &Path, rel: &str, body: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body).unwrap();
+    }
+
+    fn harness() -> Harness {
+        i_slint_backend_testing::init_no_event_loop();
+        let dir = tempfile::tempdir().unwrap();
+        // Settings go to a folder inside the test's own temp dir.
+        crate::license_mgr::TEST_HOME.with(|t| *t.borrow_mut() = Some(dir.path().join("home")));
+        let (l, r) = (dir.path().join("l"), dir.path().join("r"));
+        put(&l, "a.txt", "left only file");
+        put(&l, "both.txt", "same");
+        put(&l, "dir/x.txt", "x");
+        put(&l, "sub/s.txt", "S");
+        put(&r, "both.txt", "same");
+        put(&r, "dir/y.txt", "y");
+        put(&r, "r_only.txt", "right only file");
+        let (tx, rx) = channel();
+        let settings = Settings {
+            use_trash: false, // tests must never touch the real Trash
+            ..Settings::default()
+        };
+        let ctrl = new_controller(settings, tx);
+        let w = MainWindow::new().unwrap();
+        w.set_view_mode(1);
+        w.set_filter_index(0); // show everything, including identical files
+        wire_callbacks(&w, &ctrl);
+        w.set_left_path(SharedString::from(l.to_string_lossy().into_owned()));
+        w.set_right_path(SharedString::from(r.to_string_lossy().into_owned()));
+        let h = Harness {
+            w,
+            ctrl,
+            rx,
+            l,
+            r,
+            _dir: dir,
+        };
+        recompare(&h);
+        h
+    }
+
+    /// Run the comparison for the paths in the window and show the result.
+    fn recompare(h: &Harness) {
+        let (l, r) = (
+            PathBuf::from(h.w.get_left_path().as_str()),
+            PathBuf::from(h.w.get_right_path().as_str()),
+        );
+        let res = compare_dirs(
+            &l,
+            &r,
+            &CompareOptions::default(),
+            &CancelToken::new(),
+            &|_| {},
+        )
+        .unwrap();
+        on_compare_done(&h.ctrl, &h.w, Ok(res));
+    }
+
+    /// Wait for background work (copies, re-compares) to finish.
+    fn settle(h: &Harness) {
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(30));
+            drain_messages(&h.ctrl, &h.w, &h.rx);
+            if !h.w.get_busy() && !h.ctrl.borrow().op_running && h.rx.try_recv().is_err() {
+                // One more pass in case a refresh was just queued.
+                std::thread::sleep(Duration::from_millis(30));
+                drain_messages(&h.ctrl, &h.w, &h.rx);
+                if !h.w.get_busy() && !h.ctrl.borrow().op_running {
+                    return;
+                }
+            }
+        }
+        panic!("background work did not finish");
+    }
+
+    fn row(h: &Harness, name: &str) -> i32 {
+        let rows = h.w.get_rows();
+        (0..rows.row_count())
+            .find(|&i| rows.row_data(i).is_some_and(|r| r.name == name))
+            .unwrap_or_else(|| panic!("no row named {name}")) as i32
+    }
+
+    fn expand(h: &Harness, name: &str) {
+        h.w.invoke_toggle_dir(row(h, name), false);
+    }
+
+    fn select(h: &Harness, name: &str, side: i32) {
+        h.w.invoke_row_clicked(row(h, name), side, false, false);
+    }
+
+    fn open_menu(h: &Harness, name: &str, side: i32) -> Vec<(String, bool)> {
+        h.w.invoke_row_context(row(h, name), side);
+        let items = h.w.get_ctx_items();
+        (0..items.row_count())
+            .filter_map(|i| items.row_data(i))
+            .filter(|it| !it.separator)
+            .map(|it| (it.text.to_string(), it.enabled))
+            .collect()
+    }
+
+    fn menu_has(menu: &[(String, bool)], text: &str) -> bool {
+        menu.iter().any(|(t, _)| t == text)
+    }
+
+    fn menu_enabled(menu: &[(String, bool)], text: &str) -> bool {
+        menu.iter().any(|(t, e)| t == text && *e)
+    }
+
+    #[test]
+    fn right_click_opens_the_menu_without_panicking() {
+        let h = harness();
+        let menu = open_menu(&h, "a.txt", 0);
+        for t in [
+            "Set as Base",
+            "Copy to Right",
+            "Move to Right",
+            "Delete…",
+            "Rename…",
+            "Show in OS",
+            "Compare to Right",
+            "Compare to…",
+        ] {
+            assert!(menu_has(&menu, t), "missing {t}: {menu:?}");
+        }
+        // A file that exists only here has nothing to compare with.
+        assert!(!menu_enabled(&menu, "Compare to Right"));
+        assert!(menu_enabled(&menu, "Copy to Right"));
+        // The menu is built for the list that was clicked.
+        let right = open_menu(&h, "r_only.txt", 1);
+        assert!(menu_has(&right, "Copy to Left"), "{right:?}");
+        assert!(h.w.get_ctx_height() > 100.0);
+    }
+
+    #[test]
+    fn right_click_on_a_blank_cell_has_no_menu() {
+        let h = harness();
+        assert!(open_menu(&h, "a.txt", 1).is_empty());
+    }
+
+    #[test]
+    fn copy_to_right_copies_the_file() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("copy".into());
+        settle(&h);
+        assert_eq!(
+            fs::read_to_string(h.r.join("a.txt")).unwrap(),
+            "left only file"
+        );
+        assert!(h.l.join("a.txt").exists(), "copy keeps the original");
+    }
+
+    #[test]
+    fn copy_to_left_from_the_right_list() {
+        let h = harness();
+        select(&h, "r_only.txt", 1);
+        h.w.invoke_ctx_action("copy".into());
+        settle(&h);
+        assert_eq!(
+            fs::read_to_string(h.l.join("r_only.txt")).unwrap(),
+            "right only file"
+        );
+    }
+
+    #[test]
+    fn copying_a_folder_brings_everything_in_it() {
+        let h = harness();
+        select(&h, "sub", 0);
+        h.w.invoke_ctx_action("copy".into());
+        settle(&h);
+        assert_eq!(fs::read_to_string(h.r.join("sub/s.txt")).unwrap(), "S");
+    }
+
+    #[test]
+    fn move_to_right_removes_the_original() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("move".into());
+        settle(&h);
+        assert!(h.r.join("a.txt").exists());
+        assert!(!h.l.join("a.txt").exists());
+    }
+
+    #[test]
+    fn multiple_selected_items_are_copied_together() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.invoke_row_clicked(row(&h, "sub"), 0, false, true); // Ctrl/Cmd-click adds
+        h.w.invoke_ctx_action("copy".into());
+        settle(&h);
+        assert!(h.r.join("a.txt").exists());
+        assert!(h.r.join("sub/s.txt").exists());
+    }
+
+    #[test]
+    fn copy_that_would_replace_a_file_asks_first() {
+        let h = harness();
+        put(&h.l, "both.txt", "NEW left version");
+        recompare(&h);
+        select(&h, "both.txt", 0);
+        h.w.invoke_ctx_action("copy".into());
+        assert!(h.w.get_show_confirm(), "replacing needs confirmation");
+        assert_eq!(fs::read_to_string(h.r.join("both.txt")).unwrap(), "same");
+        // Cancelling changes nothing.
+        h.w.invoke_confirm_no();
+        assert!(!h.w.get_show_confirm());
+        assert_eq!(fs::read_to_string(h.r.join("both.txt")).unwrap(), "same");
+        // Confirming copies.
+        h.w.invoke_ctx_action("copy".into());
+        h.w.invoke_confirm_yes();
+        settle(&h);
+        assert_eq!(
+            fs::read_to_string(h.r.join("both.txt")).unwrap(),
+            "NEW left version"
+        );
+    }
+
+    #[test]
+    fn delete_asks_and_only_deletes_when_confirmed() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("delete".into());
+        assert!(h.w.get_show_confirm());
+        h.w.invoke_confirm_no();
+        assert!(h.l.join("a.txt").exists(), "cancel keeps the file");
+        h.w.invoke_ctx_action("delete".into());
+        h.w.invoke_confirm_yes();
+        settle(&h);
+        assert!(!h.l.join("a.txt").exists());
+        assert!(h.l.join("both.txt").exists(), "other files are untouched");
+    }
+
+    #[test]
+    fn delete_removes_a_selected_folder() {
+        let h = harness();
+        select(&h, "sub", 0);
+        h.w.invoke_ctx_action("delete".into());
+        h.w.invoke_confirm_yes();
+        settle(&h);
+        assert!(!h.l.join("sub").exists());
+    }
+
+    #[test]
+    fn rename_changes_the_name_on_disk() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("rename".into());
+        assert!(h.w.get_show_rename());
+        assert_eq!(h.w.get_rename_text(), "a.txt");
+        // A name that already exists is refused and the dialog stays open.
+        h.w.set_rename_text("both.txt".into());
+        h.w.invoke_rename_ok();
+        assert!(h.w.get_show_rename());
+        assert!(!h.w.get_rename_error().is_empty());
+        assert!(h.l.join("a.txt").exists());
+        h.w.set_rename_text("renamed.txt".into());
+        h.w.invoke_rename_ok();
+        settle(&h);
+        assert!(!h.w.get_show_rename());
+        assert!(h.l.join("renamed.txt").exists() && !h.l.join("a.txt").exists());
+    }
+
+    #[test]
+    fn set_as_base_changes_that_side_and_recompares() {
+        let h = harness();
+        select(&h, "dir", 0);
+        h.w.invoke_ctx_action("base".into());
+        settle(&h);
+        assert_eq!(
+            h.w.get_left_path().as_str(),
+            h.l.join("dir").to_string_lossy()
+        );
+        assert_eq!(
+            h.w.get_right_path().as_str(),
+            h.r.to_string_lossy(),
+            "right unchanged"
+        );
+        let result = h.ctrl.borrow().result.clone().unwrap();
+        assert_eq!(result.left_root, h.l.join("dir"));
+        assert_eq!(result.right_root, h.r);
+    }
+
+    #[test]
+    fn set_both_as_base_changes_both_sides_and_recompares() {
+        let h = harness();
+        select(&h, "dir", 0);
+        let menu = open_menu(&h, "dir", 0);
+        assert!(menu_has(&menu, "Set Both as Base"));
+        h.w.invoke_ctx_action("base-both".into());
+        settle(&h);
+        assert_eq!(
+            h.w.get_left_path().as_str(),
+            h.l.join("dir").to_string_lossy()
+        );
+        assert_eq!(
+            h.w.get_right_path().as_str(),
+            h.r.join("dir").to_string_lossy()
+        );
+        let result = h.ctrl.borrow().result.clone().unwrap();
+        assert_eq!(result.left_root, h.l.join("dir"));
+        assert_eq!(result.right_root, h.r.join("dir"));
+    }
+
+    #[test]
+    fn set_both_as_base_is_offered_only_when_both_sides_have_the_folder() {
+        let h = harness();
+        let only_left = open_menu(&h, "sub", 0);
+        assert!(!menu_has(&only_left, "Set Both as Base"));
+        let both = open_menu(&h, "dir", 0);
+        assert!(menu_has(&both, "Set Both as Base"));
+    }
+
+    #[test]
+    fn compare_to_the_other_side_opens_the_diff() {
+        let h = harness();
+        put(&h.l, "both.txt", "left version\n");
+        put(&h.r, "both.txt", "right version\n");
+        recompare(&h);
+        select(&h, "both.txt", 0);
+        let menu = open_menu(&h, "both.txt", 0);
+        assert!(menu_enabled(&menu, "Compare to Right"));
+        h.w.invoke_ctx_action("compare-other".into());
+        assert_eq!(h.ctrl.borrow().diff_windows.len(), 1);
+    }
+
+    #[test]
+    fn compare_to_picks_an_item_from_the_other_list() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("compare-pick".into());
+        assert!(
+            !h.w.get_pick_banner().is_empty(),
+            "banner explains what to do"
+        );
+        // Clicking the same list does nothing yet.
+        h.w.invoke_row_clicked(row(&h, "both.txt"), 0, false, false);
+        assert_eq!(h.ctrl.borrow().diff_windows.len(), 0);
+        assert!(!h.w.get_pick_banner().is_empty());
+        // Picking an item in the other list compares the two files.
+        h.w.invoke_row_clicked(row(&h, "r_only.txt"), 1, false, false);
+        assert!(h.w.get_pick_banner().is_empty());
+        assert_eq!(h.ctrl.borrow().diff_windows.len(), 1);
+    }
+
+    #[test]
+    fn compare_to_can_be_cancelled() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("compare-pick".into());
+        h.w.invoke_pick_cancel();
+        assert!(h.w.get_pick_banner().is_empty());
+        h.w.invoke_row_clicked(row(&h, "r_only.txt"), 1, false, false);
+        assert_eq!(
+            h.ctrl.borrow().diff_windows.len(),
+            0,
+            "no diff after cancelling"
+        );
+    }
+
+    #[test]
+    fn selection_keeps_one_active_list() {
+        let h = harness();
+        select(&h, "both.txt", 0);
+        select(&h, "both.txt", 1);
+        let r =
+            h.w.get_rows()
+                .row_data(row(&h, "both.txt") as usize)
+                .unwrap();
+        assert_eq!(
+            (r.sel_left, r.sel_right),
+            (1, 2),
+            "left dimmed, right active"
+        );
+        // Actions follow the active (right) list: a copy goes to the left.
+        let menu = open_menu(&h, "both.txt", 1);
+        assert!(menu_has(&menu, "Copy to Left"), "{menu:?}");
+    }
+
+    #[test]
+    fn nested_items_can_be_acted_on_after_expanding() {
+        let h = harness();
+        expand(&h, "dir");
+        select(&h, "x.txt", 0);
+        h.w.invoke_ctx_action("copy".into());
+        settle(&h);
+        assert_eq!(fs::read_to_string(h.r.join("dir/x.txt")).unwrap(), "x");
+    }
+
+    /// Right-click with the real pointer events, through the window's own mouse
+    /// handlers, and pick a menu item from the popup.
+    #[test]
+    fn real_right_click_opens_the_popup_and_a_menu_item_runs() {
+        use i_slint_backend_testing::{ElementHandle, ElementQuery};
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let h = harness();
+        h.w.show().unwrap();
+        h.w.window()
+            .set_size(slint::LogicalSize::new(1180.0, 720.0));
+        // The mouse areas of the Side-by-Side rows: two per row, left then right.
+        let mut areas: Vec<ElementHandle> = ElementQuery::from_root(&h.w)
+            .match_descendants()
+            .match_type_name("TouchArea")
+            .find_all();
+        areas.retain(|e| {
+            let sz = e.size();
+            sz.height > 20.0 && sz.height < 30.0 && sz.width > 300.0
+        });
+        assert!(!areas.is_empty(), "found no row mouse areas");
+        let a_row = row(&h, "a.txt") as usize;
+        let left_area = &areas[a_row * 2];
+        let pos = left_area.absolute_position();
+        let size = left_area.size();
+        let at = slint::LogicalPosition::new(pos.x + size.width / 2.0, pos.y + size.height / 2.0);
+        let win = h.w.window();
+        win.dispatch_event(WindowEvent::PointerMoved { position: at });
+        win.dispatch_event(WindowEvent::PointerPressed {
+            position: at,
+            button: PointerEventButton::Right,
+        });
+        win.dispatch_event(WindowEvent::PointerReleased {
+            position: at,
+            button: PointerEventButton::Right,
+        });
+        assert!(
+            h.w.get_ctx_items().row_count() > 0,
+            "right-click built no menu"
+        );
+        // The item is selected and the popup is on screen with its entries.
+        let r = h.w.get_rows().row_data(a_row).unwrap();
+        assert_eq!(r.sel_left, 2, "the clicked item becomes the selection");
+        let entry: Vec<_> =
+            ElementHandle::find_by_accessible_label(&h.w, "Copy to Right").collect();
+        assert!(!entry.is_empty(), "the popup menu is not showing");
+        // Choosing an entry runs the action.
+        entry[0].invoke_accessible_default_action();
+        settle(&h);
+        assert_eq!(
+            fs::read_to_string(h.r.join("a.txt")).unwrap(),
+            "left only file"
+        );
+    }
+
+    /// The mouse area for one list of one row (the areas come in left/right pairs).
+    fn row_area(h: &Harness, name: &str, side: usize) -> slint::LogicalPosition {
+        use i_slint_backend_testing::{ElementHandle, ElementQuery};
+        let mut areas: Vec<ElementHandle> = ElementQuery::from_root(&h.w)
+            .match_descendants()
+            .match_type_name("TouchArea")
+            .find_all();
+        areas.retain(|e| {
+            let sz = e.size();
+            sz.height > 20.0 && sz.height < 30.0 && sz.width > 300.0
+        });
+        let e = &areas[row(h, name) as usize * 2 + side];
+        let (p, sz) = (e.absolute_position(), e.size());
+        slint::LogicalPosition::new(p.x + sz.width / 2.0, p.y + sz.height / 2.0)
+    }
+
+    fn click(h: &Harness, at: slint::LogicalPosition, button: slint::platform::PointerEventButton) {
+        use slint::platform::WindowEvent;
+        let win = h.w.window();
+        win.dispatch_event(WindowEvent::PointerMoved { position: at });
+        win.dispatch_event(WindowEvent::PointerPressed {
+            position: at,
+            button,
+        });
+        win.dispatch_event(WindowEvent::PointerReleased {
+            position: at,
+            button,
+        });
+    }
+
+    #[test]
+    fn real_left_clicks_select_in_each_list_independently() {
+        use slint::platform::PointerEventButton::Left;
+        let h = harness();
+        h.w.show().unwrap();
+        h.w.window()
+            .set_size(slint::LogicalSize::new(1180.0, 720.0));
+        click(&h, row_area(&h, "both.txt", 0), Left);
+        click(&h, row_area(&h, "r_only.txt", 1), Left);
+        let both =
+            h.w.get_rows()
+                .row_data(row(&h, "both.txt") as usize)
+                .unwrap();
+        let r_only =
+            h.w.get_rows()
+                .row_data(row(&h, "r_only.txt") as usize)
+                .unwrap();
+        assert_eq!(both.sel_left, 1, "left selection stays, dimmed");
+        assert_eq!(r_only.sel_right, 2, "right list is now active");
+        // A click back in the left list makes it active again.
+        click(&h, row_area(&h, "a.txt", 0), Left);
+        let a = h.w.get_rows().row_data(row(&h, "a.txt") as usize).unwrap();
+        assert_eq!(a.sel_left, 2);
+        let r_only =
+            h.w.get_rows()
+                .row_data(row(&h, "r_only.txt") as usize)
+                .unwrap();
+        assert_eq!(r_only.sel_right, 1);
+    }
+
+    /// What the two path boxes actually display (their text inputs), as opposed
+    /// to the window properties behind them.
+    fn displayed_paths(h: &Harness) -> Vec<String> {
+        use i_slint_backend_testing::{AccessibleRole, ElementQuery};
+        ElementQuery::from_root(&h.w)
+            .match_descendants()
+            .match_accessible_role(AccessibleRole::TextInput)
+            .find_all()
+            .iter()
+            .filter_map(|e| e.accessible_value().map(|v| v.to_string()))
+            .filter(|v| v.contains('/'))
+            .fold(Vec::new(), |mut acc: Vec<String>, v| {
+                // The same box can be reported more than once.
+                if !acc.contains(&v) {
+                    acc.push(v);
+                }
+                acc
+            })
+    }
+
+    #[test]
+    fn set_as_base_updates_the_displayed_path_boxes() {
+        let h = harness();
+        h.w.show().unwrap();
+        select(&h, "dir", 0);
+        h.w.invoke_ctx_action("base".into());
+        settle(&h);
+        let shown = displayed_paths(&h);
+        let left = h.l.join("dir").to_string_lossy().into_owned();
+        let right = h.r.to_string_lossy().into_owned();
+        assert_eq!(shown, vec![left, right], "the boxes must show the new base");
+    }
+
+    #[test]
+    fn set_both_as_base_updates_both_displayed_path_boxes() {
+        let h = harness();
+        h.w.show().unwrap();
+        select(&h, "dir", 1);
+        h.w.invoke_ctx_action("base-both".into());
+        settle(&h);
+        let shown = displayed_paths(&h);
+        let left = h.l.join("dir").to_string_lossy().into_owned();
+        let right = h.r.join("dir").to_string_lossy().into_owned();
+        assert_eq!(shown, vec![left, right]);
+    }
+
+    #[test]
+    fn set_as_base_on_a_nested_folder_with_real_clicks() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::PointerEventButton::Right;
+        let h = harness();
+        put(&h.l, "dir/deep/z.txt", "z");
+        put(&h.r, "dir/deep/z2.txt", "z2");
+        recompare(&h);
+        h.w.show().unwrap();
+        h.w.window()
+            .set_size(slint::LogicalSize::new(1180.0, 720.0));
+        expand(&h, "dir");
+        expand(&h, "deep");
+        click(&h, row_area(&h, "deep", 0), Right);
+        let entry: Vec<_> = ElementHandle::find_by_accessible_label(&h.w, "Set as Base").collect();
+        assert!(!entry.is_empty(), "popup not showing");
+        entry[0].invoke_accessible_default_action();
+        settle(&h);
+        let deep = h.l.join("dir/deep").to_string_lossy().into_owned();
+        assert_eq!(h.w.get_left_path().as_str(), deep);
+        assert_eq!(
+            displayed_paths(&h),
+            vec![deep, h.r.to_string_lossy().into_owned()]
+        );
+        let result = h.ctrl.borrow().result.clone().unwrap();
+        assert_eq!(result.left_root, h.l.join("dir/deep"));
+        // The list now shows the contents of the new base.
+        assert!(h.w.get_rows().iter().any(|r| r.name == "z.txt"));
+    }
+
+    fn row_is_open(h: &Harness, name: &str) -> bool {
+        h.w.get_rows()
+            .row_data(row(h, name) as usize)
+            .unwrap()
+            .expanded
+    }
+
+    #[test]
+    fn open_folders_stay_open_after_copy_move_delete_and_rename() {
+        let h = harness();
+        put(&h.l, "dir/deep/z.txt", "z");
+        put(&h.l, "dir/more.txt", "m");
+        recompare(&h);
+        expand(&h, "dir");
+        expand(&h, "deep");
+        assert!(row_is_open(&h, "dir") && row_is_open(&h, "deep"));
+
+        // Copy.
+        select(&h, "more.txt", 0);
+        h.w.invoke_ctx_action("copy".into());
+        settle(&h);
+        assert!(row_is_open(&h, "dir"), "copy collapsed the hierarchy");
+        assert!(row_is_open(&h, "deep"), "copy collapsed a nested folder");
+
+        // Move.
+        select(&h, "z.txt", 0);
+        h.w.invoke_ctx_action("move".into());
+        settle(&h);
+        assert!(row_is_open(&h, "dir") && row_is_open(&h, "deep"), "move");
+
+        // Delete.
+        select(&h, "x.txt", 0);
+        h.w.invoke_ctx_action("delete".into());
+        h.w.invoke_confirm_yes();
+        settle(&h);
+        assert!(row_is_open(&h, "dir") && row_is_open(&h, "deep"), "delete");
+
+        // Rename a file inside the open folders.
+        select(&h, "more.txt", 0);
+        h.w.invoke_ctx_action("rename".into());
+        h.w.set_rename_text("renamed.txt".into());
+        h.w.invoke_rename_ok();
+        settle(&h);
+        assert!(row_is_open(&h, "dir") && row_is_open(&h, "deep"), "rename");
+    }
+
+    #[test]
+    fn renaming_an_open_folder_keeps_it_open() {
+        let h = harness();
+        expand(&h, "dir");
+        select(&h, "dir", 0);
+        h.w.invoke_ctx_action("rename".into());
+        h.w.set_rename_text("folder".into());
+        h.w.invoke_rename_ok();
+        settle(&h);
+        assert!(row_is_open(&h, "folder"), "the renamed folder closed");
+    }
+
+    #[test]
+    fn set_as_base_keeps_open_folders_below_the_new_base() {
+        let h = harness();
+        put(&h.l, "dir/deep/z.txt", "z");
+        put(&h.l, "dir/deep/inner/q.txt", "q");
+        recompare(&h);
+        expand(&h, "dir");
+        expand(&h, "deep");
+        expand(&h, "inner");
+        select(&h, "deep", 0);
+        h.w.invoke_ctx_action("base".into());
+        settle(&h);
+        // "deep" is now the root; "inner" inside it is still open.
+        assert!(
+            row_is_open(&h, "inner"),
+            "folders below the base should stay open"
+        );
+        assert!(h.w.get_rows().iter().any(|r| r.name == "q.txt"));
+    }
+
+    #[test]
+    fn showing_other_folders_starts_closed_again() {
+        let h = harness();
+        expand(&h, "dir");
+        assert!(row_is_open(&h, "dir"));
+        // Browsing somewhere else: a fresh hierarchy.
+        let other = h._dir.path().join("other");
+        put(&other, "dir/f.txt", "f");
+        h.w.set_left_path(other.to_string_lossy().into_owned().into());
+        recompare(&h);
+        assert!(!row_is_open(&h, "dir"));
+    }
+
+    #[test]
+    fn filter_change_and_swap_keep_open_folders() {
+        let h = harness();
+        expand(&h, "dir");
+        // Same folders, different order.
+        let (l, r) = (h.w.get_left_path(), h.w.get_right_path());
+        h.w.set_left_path(r);
+        h.w.set_right_path(l);
+        recompare(&h);
+        assert!(
+            row_is_open(&h, "dir"),
+            "a swap should not collapse the tree"
+        );
     }
 }

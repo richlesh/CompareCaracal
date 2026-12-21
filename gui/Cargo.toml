@@ -16,7 +16,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-slint = { version = "1.18", features = ["raw-window-handle-06"] }
+slint = { version = "1.18", features = ["raw-window-handle-06", "unstable-winit-030"] }
 image.workspace = true
 chrono.workspace = true
 hmac.workspace = true
@@ -34,6 +34,8 @@ objc2 = "0.5.2"
 objc2-foundation = { version = "0.2.2", features = ["NSString", "NSArray", "NSURL", "NSData", "NSGeometry"] }
 objc2-app-kit = { version = "0.2.2", features = ["NSColor", "NSColorSpace", "NSFont"] }
 raw-window-handle = "0.6"
+# Global mouse position, used to tell which side a drag-and-drop landed on.
+core-graphics = "0.24"
 # Native macOS menu bar. Pinned to the exact version Slint 1.18's winit backend
 # depends on, so there is a single muda in the tree (its MenuEvent channel is a
 # process-global that both must agree on).
@@ -51,6 +53,8 @@ windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_Graphics_
 # Linux: read the XDG desktop-portal accent color over D-Bus. Version matches
 # Slint's winit backend.
 [target.'cfg(target_os = "linux")'.dependencies]
+# Pointer position for drag-and-drop (winit's file-drop events carry none).
+x11rb = "0.13"
 zbus = { version = "5.14", default-features = false, features = ["async-io", "blocking-api"] }
 
 # Windows: embed the .ico into the executable at build time.
@@ -85,3 +89,8 @@ fontconfig = "*"
 libX11 = "*"
 libxkbcommon = "*"
 mesa-libGL = "*"
+
+[dev-dependencies]
+# Headless window for UI tests (right-click menu, selection, actions).
+i-slint-backend-testing = "=1.18.1"
+tempfile.workspace = true

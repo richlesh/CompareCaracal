@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+  <!-- Bulleted list: show all entries -->
+  <path d="M9 6H21M9 12H21M9 18H21"/>
+  <circle cx="4.5" cy="6" r="1" fill="#000000"/>
+  <circle cx="4.5" cy="12" r="1" fill="#000000"/>
+  <circle cx="4.5" cy="18" r="1" fill="#000000"/>
+</svg>

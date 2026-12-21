@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+  <!-- Two rows of byte cells joined by tick marks: compare byte by byte -->
+  <rect x="2.5" y="3.5" width="5" height="5" rx="1"/>
+  <rect x="9.5" y="3.5" width="5" height="5" rx="1"/>
+  <rect x="16.5" y="3.5" width="5" height="5" rx="1"/>
+  <path d="M5 11V13M12 11V13M19 11V13"/>
+  <rect x="2.5" y="15.5" width="5" height="5" rx="1"/>
+  <rect x="9.5" y="15.5" width="5" height="5" rx="1"/>
+  <rect x="16.5" y="15.5" width="5" height="5" rx="1"/>
+</svg>

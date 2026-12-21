@@ -22,13 +22,50 @@ use muda::{
 use slint::ComponentHandle;
 
 use crate::app::MainWindow;
+use std::cell::RefCell;
 
 // Stable ids for our custom items so we can route activation back to the UI.
 const ID_ABOUT: &str = "app.about";
 const ID_SETTINGS: &str = "app.settings";
 const ID_LICENSE: &str = "help.license";
+const ID_NEW: &str = "file.new";
 const ID_COMPARE: &str = "file.compare";
 const ID_SYNC: &str = "file.sync";
+// Recents items are "recent.<index>"; "recent.clear" empties the list.
+const ID_RECENT_PREFIX: &str = "recent.";
+
+thread_local! {
+    /// The File > Recents submenu, rebuilt whenever the list changes.
+    static RECENTS: RefCell<Option<Submenu>> = const { RefCell::new(None) };
+}
+
+/// Replace the items in File > Recents with `labels` (newest first).
+pub fn set_recents(labels: &[String]) {
+    RECENTS.with(|r| {
+        let r = r.borrow();
+        let Some(sub) = r.as_ref() else { return };
+        while sub.remove_at(0).is_some() {}
+        if labels.is_empty() {
+            let _ = sub.append(&MenuItem::new("No Recent Comparisons", false, None));
+            return;
+        }
+        for (i, label) in labels.iter().enumerate() {
+            let _ = sub.append(&MenuItem::with_id(
+                format!("{ID_RECENT_PREFIX}{i}"),
+                label,
+                true,
+                None,
+            ));
+        }
+        let _ = sub.append(&PredefinedMenuItem::separator());
+        let _ = sub.append(&MenuItem::with_id(
+            format!("{ID_RECENT_PREFIX}clear"),
+            "Clear Recents",
+            true,
+            None,
+        ));
+    });
+}
 // Edit items. macOS predefined Cut/Copy/Paste use the AppKit responder chain,
 // which never reaches Slint's `TextInput` (it isn't an NSText responder), so
 // paste etc. silently do nothing in our dialog fields. Use custom items that
@@ -77,6 +114,12 @@ pub fn install(window: &MainWindow) -> Menu {
 
     // ---- File -----------------------------------------------------------
     let file_menu = Submenu::new("File", true);
+    let new_item = MenuItem::with_id(
+        ID_NEW,
+        "New",
+        true,
+        Some(Accelerator::new(Some(Modifiers::META), Code::KeyN)),
+    );
     let compare_item = MenuItem::with_id(
         ID_COMPARE,
         "Compare",
@@ -92,11 +135,16 @@ pub fn install(window: &MainWindow) -> Menu {
             Code::KeyS,
         )),
     );
+    let recents_menu = Submenu::new("Recents", true);
+    RECENTS.with(|r| *r.borrow_mut() = Some(recents_menu.clone()));
     menu.append(&file_menu).unwrap();
     file_menu
         .append_items(&[
+            &new_item,
+            &PredefinedMenuItem::separator(),
             &compare_item,
             &sync_item,
+            &recents_menu,
             &PredefinedMenuItem::separator(),
             &PredefinedMenuItem::close_window(None),
         ])
@@ -181,10 +229,19 @@ fn install_event_handler(window: &MainWindow) {
 /// predefined Quit/Edit items, which macOS handles itself) are ignored.
 fn dispatch(window: &MainWindow, id: &MenuId) {
     let id_str = id.as_ref();
+    if let Some(rest) = id_str.strip_prefix(ID_RECENT_PREFIX) {
+        if rest == "clear" {
+            window.invoke_clear_recents();
+        } else if let Ok(i) = rest.parse::<i32>() {
+            window.invoke_open_recent(i);
+        }
+        return;
+    }
     match id_str {
         ID_ABOUT => window.invoke_open_about(),
         ID_SETTINGS => window.invoke_open_settings(),
         ID_LICENSE => window.invoke_open_license(),
+        ID_NEW => window.invoke_new_window(),
         ID_COMPARE => window.invoke_compare(),
         ID_SYNC => window.invoke_open_sync(),
         ID_CUT => window.invoke_edit_cut(),

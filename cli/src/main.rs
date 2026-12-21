@@ -64,6 +64,15 @@ struct Common {
     /// Skip files and folders matching this glob (repeatable).
     #[arg(long)]
     exclude: Vec<String>,
+    /// Skip only files matching this glob (repeatable).
+    #[arg(long)]
+    exclude_file: Vec<String>,
+    /// Only compare files inside folders matching this glob (repeatable).
+    #[arg(long)]
+    include_folder: Vec<String>,
+    /// Skip only folders matching this glob, with their contents (repeatable).
+    #[arg(long)]
+    exclude_folder: Vec<String>,
     /// Include names that start with a dot.
     #[arg(long)]
     hidden: bool,
@@ -152,8 +161,10 @@ fn options(c: &Common) -> Result<CompareOptions> {
         },
         mtime_tolerance: Duration::from_secs_f64(c.tolerance),
         filter: Filter {
-            include: c.include.clone(),
-            exclude: c.exclude.clone(),
+            include_files: c.include.clone(),
+            exclude_files: [c.exclude.clone(), c.exclude_file.clone()].concat(),
+            include_folders: c.include_folder.clone(),
+            exclude_folders: [c.exclude.clone(), c.exclude_folder.clone()].concat(),
             show_hidden: c.hidden,
         },
         follow_symlinks: c.follow_symlinks,

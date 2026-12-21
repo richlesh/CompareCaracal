@@ -445,7 +445,7 @@ mod tests {
         write(&l.join("skip.o"), "o", 1000);
         write(&l.join(".hidden"), "h", 1000);
         let mut opts = CompareOptions::default();
-        opts.filter.exclude.push("*.o".into());
+        opts.filter.exclude_files.push("*.o".into());
         let res = run(&l, &r, &opts);
         assert_eq!(status(&res, "x"), Status::TypeMismatch);
         assert!(res.entries.iter().all(|e| e.rel != Path::new("skip.o")));

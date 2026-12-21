@@ -12,7 +12,7 @@ import {
     HorizontalBox,
     Palette,
 } from "std-widgets.slint";
-import { Theme, Hyperlink, DialogScrim, ClipField } from "theme.slint";
+import { Theme, Hyperlink, DialogScrim, ClipField, ClipArea } from "theme.slint";
 import { TextDiffWindow, DiffRow, DiffSeg } from "diff.slint";
 
 // Re-exported so the Rust controller can instantiate them.
@@ -33,6 +33,133 @@ export struct FolderRow {
     left-time: string,
     right-size: string,
     right-time: string,
+    // Side-by-side view: which sides have the item, and whether each is a folder.
+    has-left: bool,
+    has-right: bool,
+    left-dir: bool,
+    right-dir: bool,
+    // Side-by-Side selection state per list: 0 none, 1 selected in the
+    // inactive list, 2 selected in the active list.
+    sel-left: int,
+    sel-right: int,
+}
+
+// One entry of the right-click menu.
+export struct CtxItem {
+    id: string,
+    text: string,
+    enabled: bool,
+    separator: bool,
+}
+
+// A labelled, icon-headed text box for one pattern list in the filter editor.
+component PatternBox inherits VerticalLayout {
+    in property <string> label;
+    in property <image> icon;
+    in property <brush> tint;
+    in-out property <string> text <=> area.text;
+    in property <int> edit-op;
+    in property <int> edit-serial;
+    spacing: 4px;
+    HorizontalLayout {
+        spacing: 6px;
+        Image {
+            width: 18px;
+            height: 18px;
+            source: root.icon;
+            colorize: root.tint;
+        }
+        Text { text: root.label; vertical-alignment: center; color: Theme.text; font-weight: 700; }
+    }
+    area := ClipArea {
+        vertical-stretch: 1;
+        min-height: 90px;
+        edit-op: root.edit-op;
+        edit-serial: root.edit-serial;
+    }
+}
+
+// One highlight color in the Settings dialog.
+export struct HlRow {
+    label: string,
+    color: color,
+    hex: string,
+}
+
+// One entry of the color palette popup.
+export struct Swatch {
+    color: color,
+    hex: string,
+}
+
+// A labelled color: hex field plus a swatch that opens a palette popup.
+component HlCell inherits HorizontalLayout {
+    in property <string> label;
+    in property <color> swatch;
+    in property <string> hex;
+    in property <[Swatch]> presets;
+    in property <int> edit-op;
+    in property <int> edit-serial;
+    callback hex-edited(string);
+    callback picked(string);
+    spacing: 8px;
+    Text {
+        horizontal-stretch: 1;
+        text: root.label;
+        vertical-alignment: center;
+        color: Theme.text;
+        overflow: elide;
+    }
+    ClipField {
+        width: 92px;
+        text: root.hex;
+        edit-op: root.edit-op;
+        edit-serial: root.edit-serial;
+        edited => { root.hex-edited(self.text); }
+    }
+    Rectangle {
+        width: 32px;
+        height: 32px;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: root.swatch;
+        accessible-role: button;
+        accessible-label: "Choose " + root.label + " color";
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => { pop.show(); }
+        }
+        pop := PopupWindow {
+            x: parent.width - self.width;
+            y: parent.height + 4px;
+            width: 6 * 30px + 6px;
+            height: 4 * 30px + 6px;
+            Rectangle {
+                background: Theme.card-bg;
+                border-width: 1px;
+                border-color: Theme.border;
+                border-radius: 6px;
+                for p[i] in root.presets: Rectangle {
+                    x: 6px + mod(i, 6) * 30px;
+                    y: 6px + floor(i / 6) * 30px;
+                    width: 24px;
+                    height: 24px;
+                    border-radius: 4px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    background: p.color;
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.picked(p.hex);
+                            pop.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // One line of the sync plan shown in the Sync dialog.
@@ -44,12 +171,323 @@ export struct PlanRow {
     kind: int,
 }
 
+// A square toolbar button showing an SVG icon. `checked` marks the active
+// choice of a mutually exclusive group.
+component ToolButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> checked: false;
+    in property <string> label;
+    // False greys the button out and ignores clicks.
+    in property <bool> btn-enabled: true;
+    // Anchor the tooltip to the button's right edge (for buttons at the right
+    // end of the window, so it is not cut off).
+    in property <bool> tip-right: false;
+    callback clicked();
+    width: 32px;
+    height: 32px;
+    border-radius: 6px;
+    opacity: root.btn-enabled ? 1.0 : 0.35;
+    border-width: 1px;
+    border-color: root.checked ? Theme.highlight : transparent;
+    background: root.checked ? Theme.highlight : (touch.has-hover ? Theme.hover-row : transparent);
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-enabled: root.btn-enabled;
+    accessible-action-default => { if root.btn-enabled { root.clicked(); } }
+
+    // Tooltip: appears below the button once the pointer has rested on it for a
+    // moment, and closes when the pointer leaves.
+    property <bool> tip-shown: false;
+    Timer {
+        interval: 500ms;
+        running: touch.has-hover && !root.tip-shown && root.btn-enabled;
+        triggered => {
+            root.tip-shown = true;
+            tip.show();
+        }
+    }
+    tip := PopupWindow {
+        x: root.tip-right ? root.width - self.width : 0px;
+        y: root.height + 4px;
+        width: tip-label.preferred-width + 20px;
+        height: 26px;
+        close-policy: PopupClosePolicy.no-auto-close;
+        Rectangle {
+            background: Theme.card-bg;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: 4px;
+            tip-label := Text {
+                text: root.label;
+                color: Theme.text;
+                font-size: 13px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.btn-enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        changed has-hover => {
+            if !self.has-hover {
+                root.tip-shown = false;
+                tip.close();
+            }
+        }
+    }
+    Image {
+        width: 20px;
+        height: 20px;
+        source: root.icon;
+        colorize: root.checked ? Theme.highlight-text : Theme.text;
+    }
+}
+
+// One row of the filter popup menu.
+component FilterMenuRow inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    in property <bool> row-enabled: true;
+    callback activated();
+    height: 28px;
+    background: (ta.has-hover && root.row-enabled) ? Theme.hover-row : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.row-enabled;
+    accessible-action-default => { if root.row-enabled { root.activated(); } }
+    Rectangle {
+        x: 10px;
+        y: (parent.height - self.height) / 2;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: root.active ? Theme.accent : transparent;
+    }
+    Text {
+        x: 28px;
+        width: parent.width - 38px;
+        height: parent.height;
+        text: root.text;
+        vertical-alignment: center;
+        color: root.row-enabled ? Theme.text : Theme.muted-text;
+        font-weight: root.active ? 700 : 400;
+        overflow: elide;
+    }
+    ta := TouchArea {
+        enabled: root.row-enabled;
+        mouse-cursor: pointer;
+        clicked => { root.activated(); }
+    }
+}
+
+// Funnel button that opens a menu of the saved filters, with the active
+// filter's name beside it ("None" when there is no filter).
+component FilterButton inherits Rectangle {
+    in property <[string]> names;
+    // Name of the active filter, or "" for none.
+    in property <string> active;
+    callback selected(int);   // index into `names`, or -1 for None
+    callback add();
+    callback edit();
+
+    height: 32px;
+    width: 32px + 6px + min(name-text.preferred-width, 170px);
+
+    HorizontalLayout {
+        spacing: 6px;
+        ToolButton {
+            icon: @image-url("icons/filter-funnel.svg");
+            label: "Filters";
+            checked: root.active != "";
+            clicked => { pop.show(); }
+        }
+        Rectangle {
+            width: min(name-text.preferred-width, 170px);
+            name-text := Text {
+                width: parent.width;
+                text: root.active == "" ? "None" : root.active;
+                vertical-alignment: center;
+                color: Theme.text;
+                overflow: elide;
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { pop.show(); }
+            }
+        }
+    }
+
+    pop := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: 260px;
+        height: 28px * 3 + 18px + min(root.names.length, 8) * 28px;
+        Rectangle {
+            background: Theme.card-bg;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: 6px;
+            VerticalLayout {
+                padding: 4px;
+                FilterMenuRow {
+                    text: "None";
+                    active: root.active == "";
+                    activated => { root.selected(-1); pop.close(); }
+                }
+                Rectangle { height: 5px; Rectangle { y: 2px; height: 1px; background: Theme.border; } }
+                ListView {
+                    height: min(root.names.length, 8) * 28px;
+                    for n[i] in root.names: FilterMenuRow {
+                        text: n;
+                        active: n == root.active;
+                        activated => { root.selected(i); pop.close(); }
+                    }
+                }
+                Rectangle { height: 5px; Rectangle { y: 2px; height: 1px; background: Theme.border; } }
+                FilterMenuRow {
+                    text: "Add…";
+                    activated => { root.add(); pop.close(); }
+                }
+                FilterMenuRow {
+                    text: "Edit…";
+                    row-enabled: root.active != "";
+                    activated => { root.edit(); pop.close(); }
+                }
+            }
+        }
+    }
+}
+
+// One row of the right-click menu.
+component CtxRow inherits Rectangle {
+    in property <string> text;
+    in property <bool> row-enabled: true;
+    in property <bool> separator: false;
+    callback activated();
+    height: root.separator ? 9px : 28px;
+    background: (!root.separator && ta.has-hover && root.row-enabled) ? Theme.hover-row : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.row-enabled;
+    accessible-action-default => { if root.row-enabled && !root.separator { root.activated(); } }
+    if root.separator: Rectangle {
+        y: 4px;
+        height: 1px;
+        background: Theme.border;
+    }
+    if !root.separator: Text {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        text: root.text;
+        vertical-alignment: center;
+        color: root.row-enabled ? Theme.text : Theme.muted-text;
+        overflow: elide;
+    }
+    ta := TouchArea {
+        enabled: root.row-enabled && !root.separator;
+        mouse-cursor: pointer;
+        clicked => { root.activated(); }
+    }
+}
+
+// One side (left or right) of a row in the Side-by-Side view: indentation, a
+// folder disclosure marker, a folder or document icon, the name, size and date.
+// Draws a blank filler when the item does not exist on this side.
+component SideCell inherits Rectangle {
+    in property <bool> present;
+    in property <string> name;
+    in property <bool> is-dir;
+    in property <bool> expanded;
+    in property <int> depth;
+    in property <string> size;
+    in property <string> time;
+    in property <int> sel;
+    in property <int> kind;
+    in property <bool> newer;
+    // `all` is true for an Option/Alt-click: apply to every subfolder too.
+    callback toggle(bool);
+
+    clip: true;
+    background: !root.present ? Theme.diff-filler
+        : (root.sel == 2 ? Theme.highlight : Theme.status-bg(root.kind));
+
+    // A selection in the list that is not active is shown dimmed.
+    Rectangle {
+        visible: root.present && root.sel == 1;
+        background: Theme.highlight;
+        opacity: 0.35;
+    }
+
+    if root.present: HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 8px;
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            spacing: 4px;
+            Rectangle { width: root.depth * 16px; }
+            Rectangle {
+                width: 14px;
+                if root.is-dir: TouchArea {
+                    mouse-cursor: pointer;
+                    pointer-event(e) => {
+                        if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
+                            root.toggle(e.modifiers.alt);
+                        }
+                    }
+                    Text {
+                        text: root.expanded ? "v" : ">";
+                        color: Theme.muted-text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            Image {
+                width: 16px;
+                height: 16px;
+                y: (parent.height - self.height) / 2;
+                source: root.is-dir ? @image-url("icons/folder.svg") : @image-url("icons/document.svg");
+                colorize: root.is-dir ? #e0a82e : Theme.muted-text;
+            }
+            Text {
+                text: root.name;
+                color: root.sel == 2 ? Theme.highlight-text : Theme.text;
+                font-weight: root.is-dir ? 700 : 400;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        Text {
+            width: 80px;
+            text: root.size;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            font-weight: root.newer ? 700 : 400;
+            color: root.sel == 2 ? Theme.highlight-text : Theme.text;
+        }
+        Text {
+            width: 150px;
+            text: root.time;
+            vertical-alignment: center;
+            font-weight: root.newer ? 700 : 400;
+            color: root.sel == 2 ? Theme.highlight-text : Theme.text;
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     title: "CompareCaracal";
     preferred-width: 1180px;
     preferred-height: 720px;
     min-width: 760px;
-    min-height: 420px;
+    min-height: 580px;
     icon: root.window-icon;
     background: Theme.window-bg;
 
@@ -82,33 +520,70 @@ export component MainWindow inherits Window {
     in-out property <int> settings-theme-index: 1;
     in-out property <int> settings-font-index: 0;
     in-out property <int> settings-mode-index: 0;
-    in-out property <bool> settings-show-hidden: false;
+    // Named filters: names for the toolbar menu, and the active one ("" = None).
+    in property <[string]> filter-names: [];
+    in property <string> active-filter: "";
+    callback filter-selected(int);
+    callback filter-add();
+    callback filter-edit();
+    // Filter editor dialog.
+    in property <bool> show-filter-edit: false;
+    in property <string> fe-title: "Filter";
+    in-out property <string> fe-name;
+    in-out property <string> fe-include-files;
+    in-out property <string> fe-exclude-files;
+    in-out property <string> fe-include-folders;
+    in-out property <string> fe-exclude-folders;
+    in-out property <bool> fe-show-hidden: false;
+    in property <string> fe-error;
+    in property <bool> fe-can-delete: false;
+    in-out property <bool> fe-confirm-delete: false;
+    callback filter-save();
+    callback filter-cancel();
+    callback filter-delete();
+    callback filter-clear();
+    // Highlight colors for the theme chosen in the Settings dialog.
+    in property <[HlRow]> highlight-rows: [];
+    in property <[Swatch]> highlight-presets: [];
+    callback highlight-hex-edited(int, string);
+    callback highlight-picked(int, string);
+    callback highlight-reset();
     in-out property <bool> settings-use-trash: true;
     in-out property <string> status;
 
     // ---- Compare state -------------------------------------------------
     in-out property <string> left-path;
     in-out property <string> right-path;
-    in-out property <string> exclude-patterns;
     // 0 size+time, 1 content hash, 2 byte by byte
     in-out property <int> mode-index: 0;
     // 0 all, 1 differences, 2 left only, 3 right only, 4 identical
     in-out property <int> filter-index: 1;
-    in-out property <bool> show-hidden: false;
     in property <[FolderRow]> rows: [];
     in property <bool> busy: false;
     in property <string> progress-text;
     in property <string> summary;
     in-out property <int> selected-row: -1;
+    // 0 = Unified, 1 = Side-by-Side
+    in-out property <int> view-mode: 0;
+    // Recent comparisons for the File > Recents menu, newest first.
+    in property <[string]> recent-labels: [];
+    callback open-recent(int);
+    callback clear-recents();
+    // Drag-and-drop feedback: 0 none, 1 left half is the target, 2 right half.
+    in property <int> drop-hover: 0;
+    callback view-mode-changed(int);
 
     callback compare();
     callback cancel-compare();
     callback browse-left();
     callback browse-right();
     callback swap-sides();
+    callback up-left();
+    callback up-right();
+    callback up-both();
     callback filter-changed();
     callback row-double-clicked(int);
-    callback toggle-dir(int);
+    callback toggle-dir(int, bool);
 
     // ---- Sync dialog state ---------------------------------------------
     in property <bool> show-sync: false;
@@ -133,6 +608,32 @@ export component MainWindow inherits Window {
     property <int> edit-serial: 0;
     in-out property <int> license-key-cursor-serial: 0;
 
+    callback new-window();
+    // Side-by-Side selection and the right-click menu.
+    callback row-clicked(int, int, bool, bool);   // row, side (0 left, 1 right), shift, ctrl/cmd
+    callback row-context(int, int);               // row, side
+    callback ctx-action(string);
+    in-out property <length> ctx-x: 0px;
+    in-out property <length> ctx-y: 0px;
+    in property <[CtxItem]> ctx-items: [];
+    in property <length> ctx-height: 0px;
+    // Banner shown while choosing the item to compare with ("" = none).
+    in property <string> pick-banner: "";
+    callback pick-cancel();
+    // Generic yes/no confirmation (delete, overwrite).
+    in property <bool> show-confirm: false;
+    in property <string> confirm-title;
+    in property <string> confirm-message;
+    in property <string> confirm-ok: "OK";
+    callback confirm-yes();
+    callback confirm-no();
+    // Rename dialog.
+    in property <bool> show-rename: false;
+    in property <string> rename-title;
+    in-out property <string> rename-text;
+    in property <string> rename-error;
+    callback rename-ok();
+    callback rename-cancel();
     callback open-settings();
     callback open-license();
     callback open-about();
@@ -166,8 +667,24 @@ export component MainWindow inherits Window {
         }
         Menu {
             title: "File";
+            MenuItem { title: "New"; activated => { root.new-window(); } }
+            MenuSeparator { }
             MenuItem { title: "Compare"; activated => { root.compare(); } }
             MenuItem { title: "Synchronize…"; activated => { root.open-sync(); } }
+            Menu {
+                title: "Recents";
+                for label[i] in root.recent-labels: MenuItem {
+                    title: label;
+                    activated => { root.open-recent(i); }
+                }
+                MenuSeparator { }
+                MenuItem {
+                    title: "Clear Recents";
+                    enabled: root.recent-labels.length > 0;
+                    activated => { root.clear-recents(); }
+                }
+            }
+            MenuSeparator { }
             MenuItem { title: "Close Window"; activated => { root.quit(); } }
         }
         Menu {
@@ -183,7 +700,116 @@ export component MainWindow inherits Window {
         }
     }
 
-    VerticalBox {
+    VerticalLayout {
+      // ---- Toolbar ------------------------------------------------------
+      Rectangle {
+        height: 40px;
+        background: Theme.card-bg;
+        HorizontalLayout {
+            padding: 4px;
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 4px;
+            ToolButton {
+                icon: @image-url("icons/view-unified.svg");
+                label: "Unified view";
+                checked: root.view-mode == 0;
+                clicked => { root.view-mode = 0; root.view-mode-changed(0); }
+            }
+            ToolButton {
+                icon: @image-url("icons/view-side-by-side.svg");
+                label: "Side-by-Side view";
+                checked: root.view-mode == 1;
+                clicked => { root.view-mode = 1; root.view-mode-changed(1); }
+            }
+            Rectangle {
+                width: 9px;
+                Rectangle { x: 4px; width: 1px; background: Theme.border; }
+            }
+            ToolButton {
+                icon: @image-url("icons/compare-size-time.svg");
+                label: "Compare by size and modified time";
+                checked: root.mode-index == 0;
+                clicked => { root.mode-index = 0; }
+            }
+            ToolButton {
+                icon: @image-url("icons/compare-hash.svg");
+                label: "Compare by content hash";
+                checked: root.mode-index == 1;
+                clicked => { root.mode-index = 1; }
+            }
+            ToolButton {
+                icon: @image-url("icons/compare-bytes.svg");
+                label: "Compare byte by byte";
+                checked: root.mode-index == 2;
+                clicked => { root.mode-index = 2; }
+            }
+            Rectangle {
+                width: 9px;
+                Rectangle { x: 4px; width: 1px; background: Theme.border; }
+            }
+            ToolButton {
+                icon: @image-url("icons/show-all.svg");
+                label: "Show all items";
+                checked: root.filter-index == 0;
+                clicked => { root.filter-index = 0; root.filter-changed(); }
+            }
+            ToolButton {
+                icon: @image-url("icons/show-different.svg");
+                label: "Show differences";
+                checked: root.filter-index == 1;
+                clicked => { root.filter-index = 1; root.filter-changed(); }
+            }
+            ToolButton {
+                icon: @image-url("icons/show-left-only.svg");
+                label: "Show items only on the left";
+                checked: root.filter-index == 2;
+                clicked => { root.filter-index = 2; root.filter-changed(); }
+            }
+            ToolButton {
+                icon: @image-url("icons/show-right-only.svg");
+                label: "Show items only on the right";
+                checked: root.filter-index == 3;
+                clicked => { root.filter-index = 3; root.filter-changed(); }
+            }
+            ToolButton {
+                icon: @image-url("icons/show-identical.svg");
+                label: "Show identical items";
+                checked: root.filter-index == 4;
+                clicked => { root.filter-index = 4; root.filter-changed(); }
+            }
+            Rectangle {
+                width: 9px;
+                Rectangle { x: 4px; width: 1px; background: Theme.border; }
+            }
+            FilterButton {
+                names: root.filter-names;
+                active: root.active-filter;
+                selected(i) => { root.filter-selected(i); }
+                add => { root.filter-add(); }
+                edit => { root.filter-edit(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            ToolButton {
+                icon: root.busy ? @image-url("icons/stop.svg") : @image-url("icons/compare-run.svg");
+                label: root.busy ? "Cancel the comparison" : "Compare";
+                tip-right: true;
+                clicked => {
+                    if root.busy { root.cancel-compare(); } else { root.compare(); }
+                }
+            }
+            ToolButton {
+                icon: @image-url("icons/sync-run.svg");
+                label: "Synchronize…";
+                tip-right: true;
+                btn-enabled: !root.busy && root.rows.length > 0;
+                clicked => { root.open-sync(); }
+            }
+        }
+        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+      }
+
+      VerticalBox {
         padding: 10px;
         spacing: 8px;
 
@@ -200,7 +826,21 @@ export component MainWindow inherits Window {
                 accepted => { root.compare(); }
             }
             Button { text: "Browse…"; clicked => { root.browse-left(); } }
-            Button { text: "⇄"; clicked => { root.swap-sides(); } }
+            ToolButton {
+                icon: @image-url("icons/up-folder.svg");
+                label: "Left side: go up one folder";
+                clicked => { root.up-left(); }
+            }
+            ToolButton {
+                icon: @image-url("icons/up-both.svg");
+                label: "Both sides: go up one folder";
+                clicked => { root.up-both(); }
+            }
+            ToolButton {
+                icon: @image-url("icons/swap-sides.svg");
+                label: "Swap left and right";
+                clicked => { root.swap-sides(); }
+            }
             ClipField {
                 horizontal-stretch: 1;
                 placeholder-text: "Right folder";
@@ -210,145 +850,257 @@ export component MainWindow inherits Window {
                 accepted => { root.compare(); }
             }
             Button { text: "Browse…"; clicked => { root.browse-right(); } }
-        }
-
-        // ---- Options ----------------------------------------------------
-        HorizontalBox {
-            padding: 0px;
-            spacing: 8px;
-            Text { text: "Compare by"; vertical-alignment: center; color: Theme.text; }
-            ComboBox {
-                model: ["Size and time", "Content hash", "Byte by byte"];
-                current-index <=> root.mode-index;
-            }
-            Text { text: "Show"; vertical-alignment: center; color: Theme.text; }
-            ComboBox {
-                model: ["All", "Differences", "Left only", "Right only", "Identical"];
-                current-index <=> root.filter-index;
-                selected(v) => { root.filter-changed(); }
-            }
-            Text { text: "Exclude"; vertical-alignment: center; color: Theme.text; }
-            ClipField {
-                horizontal-stretch: 1;
-                min-width: 120px;
-                placeholder-text: "*.o, node_modules, build/out";
-                text <=> root.exclude-patterns;
-                edit-op: root.edit-op;
-                edit-serial: root.edit-serial;
-                accepted => { root.compare(); }
-            }
-            CheckBox { text: "Hidden"; checked <=> root.show-hidden; }
-            if !root.busy: Button { text: "Compare"; primary: true; clicked => { root.compare(); } }
-            if root.busy: Button { text: "Cancel"; clicked => { root.cancel-compare(); } }
-            Button { text: "Sync…"; enabled: !root.busy && root.rows.length > 0; clicked => { root.open-sync(); } }
-        }
-
-        // ---- Column headers ----------------------------------------------
-        Rectangle {
-            height: 24px;
-            background: Theme.card-bg;
-            HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                spacing: 8px;
-                Text { horizontal-stretch: 1; text: "Name"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
-                Text { width: 80px; text: "Left size"; font-weight: 700; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
-                Text { width: 150px; text: "Left modified"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
-                Text { width: 100px; text: "Status"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
-                Text { width: 80px; text: "Right size"; font-weight: 700; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
-                Text { width: 150px; text: "Right modified"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+            ToolButton {
+                icon: @image-url("icons/up-folder.svg");
+                label: "Right side: go up one folder";
+                clicked => { root.up-right(); }
             }
         }
 
-        // ---- Rows -------------------------------------------------------
-        Rectangle {
+        if root.view-mode == 0: VerticalLayout {
             vertical-stretch: 1;
-            border-width: 1px;
-            border-color: Theme.border;
-            ListView {
-                for r[i] in root.rows: Rectangle {
-                    height: 24px;
-                    background: i == root.selected-row ? Theme.highlight
-                        : Theme.status-bg(r.kind);
-                    touch := TouchArea {
-                        clicked => { root.selected-row = i; }
-                        double-clicked => { root.row-double-clicked(i); }
-                    }
-                    HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        spacing: 8px;
-                        // Name with indentation and a folder disclosure marker.
+            spacing: 8px;
+            // ---- Column headers ----------------------------------------------
+            Rectangle {
+                height: 24px;
+                background: Theme.card-bg;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    Text { horizontal-stretch: 1; text: "Name"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                    Text { width: 80px; text: "Left size"; font-weight: 700; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
+                    Text { width: 150px; text: "Left modified"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                    Text { width: 100px; text: "Status"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                    Text { width: 80px; text: "Right size"; font-weight: 700; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
+                    Text { width: 150px; text: "Right modified"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                }
+            }
+
+            // ---- Rows -------------------------------------------------------
+            Rectangle {
+                vertical-stretch: 1;
+                border-width: 1px;
+                border-color: Theme.border;
+                ListView {
+                    for r[i] in root.rows: Rectangle {
+                        height: 24px;
+                        background: i == root.selected-row ? Theme.highlight
+                            : Theme.status-bg(r.kind);
+                        touch := TouchArea {
+                            clicked => { root.selected-row = i; }
+                            double-clicked => { root.row-double-clicked(i); }
+                        }
                         HorizontalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 0px;
-                            Rectangle { width: r.depth * 16px; }
-                            Rectangle {
-                                width: 18px;
-                                if r.is-dir: TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.toggle-dir(i); }
-                                    Text {
-                                        text: r.expanded ? "v" : ">";
-                                        color: Theme.muted-text;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 8px;
+                            // Name with indentation and a folder disclosure marker.
+                            HorizontalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 0px;
+                                Rectangle { width: r.depth * 16px; }
+                                Rectangle {
+                                    width: 18px;
+                                    if r.is-dir: TouchArea {
+                                        mouse-cursor: pointer;
+                                        pointer-event(e) => {
+                                            if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
+                                                root.toggle-dir(i, e.modifiers.alt);
+                                            }
+                                        }
+                                        Text {
+                                            text: r.expanded ? "v" : ">";
+                                            color: Theme.muted-text;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
                                     }
+                                }
+                                Text {
+                                    text: r.name + (r.is-dir ? "/" : "");
+                                    color: i == root.selected-row ? Theme.highlight-text : Theme.text;
+                                    font-weight: r.is-dir ? 700 : 400;
+                                    vertical-alignment: center;
+                                    overflow: elide;
                                 }
                             }
                             Text {
-                                text: r.name + (r.is-dir ? "/" : "");
-                                color: i == root.selected-row ? Theme.highlight-text : Theme.text;
-                                font-weight: r.is-dir ? 700 : 400;
+                                width: 80px;
+                                text: r.left-size;
+                                horizontal-alignment: right;
                                 vertical-alignment: center;
-                                overflow: elide;
+                                font-weight: r.newer == 1 ? 700 : 400;
+                                color: i == root.selected-row ? Theme.highlight-text : Theme.text;
                             }
-                        }
-                        Text {
-                            width: 80px;
-                            text: r.left-size;
-                            horizontal-alignment: right;
-                            vertical-alignment: center;
-                            font-weight: r.newer == 1 ? 700 : 400;
-                            color: i == root.selected-row ? Theme.highlight-text : Theme.text;
-                        }
-                        Text {
-                            width: 150px;
-                            text: r.left-time;
-                            vertical-alignment: center;
-                            font-weight: r.newer == 1 ? 700 : 400;
-                            color: i == root.selected-row ? Theme.highlight-text : Theme.text;
-                        }
-                        Text {
-                            width: 100px;
-                            text: r.status;
-                            vertical-alignment: center;
-                            font-weight: 700;
-                            color: i == root.selected-row ? Theme.highlight-text : Theme.status-fg(r.kind);
-                        }
-                        Text {
-                            width: 80px;
-                            text: r.right-size;
-                            horizontal-alignment: right;
-                            vertical-alignment: center;
-                            font-weight: r.newer == 2 ? 700 : 400;
-                            color: i == root.selected-row ? Theme.highlight-text : Theme.text;
-                        }
-                        Text {
-                            width: 150px;
-                            text: r.right-time;
-                            vertical-alignment: center;
-                            font-weight: r.newer == 2 ? 700 : 400;
-                            color: i == root.selected-row ? Theme.highlight-text : Theme.text;
+                            Text {
+                                width: 150px;
+                                text: r.left-time;
+                                vertical-alignment: center;
+                                font-weight: r.newer == 1 ? 700 : 400;
+                                color: i == root.selected-row ? Theme.highlight-text : Theme.text;
+                            }
+                            Text {
+                                width: 100px;
+                                text: r.status;
+                                vertical-alignment: center;
+                                font-weight: 700;
+                                color: i == root.selected-row ? Theme.highlight-text : Theme.status-fg(r.kind);
+                            }
+                            Text {
+                                width: 80px;
+                                text: r.right-size;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                font-weight: r.newer == 2 ? 700 : 400;
+                                color: i == root.selected-row ? Theme.highlight-text : Theme.text;
+                            }
+                            Text {
+                                width: 150px;
+                                text: r.right-time;
+                                vertical-alignment: center;
+                                font-weight: r.newer == 2 ? 700 : 400;
+                                color: i == root.selected-row ? Theme.highlight-text : Theme.text;
+                            }
                         }
                     }
                 }
+                if root.rows.length == 0 && !root.busy: Text {
+                    text: "Choose two folders and press Compare.";
+                    color: Theme.muted-text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
             }
-            if root.rows.length == 0 && !root.busy: Text {
-                text: "Choose two folders and press Compare.";
-                color: Theme.muted-text;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+
+        }
+
+        // ---- Side-by-Side -----------------------------------------------
+        if root.view-mode == 1: VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 8px;
+
+            if root.pick-banner != "": Rectangle {
+                height: 30px;
+                background: Theme.card-bg;
+                border-width: 1px;
+                border-color: Theme.accent;
+                border-radius: 4px;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 6px;
+                    spacing: 8px;
+                    Text { horizontal-stretch: 1; text: root.pick-banner; vertical-alignment: center; color: Theme.text; overflow: elide; }
+                    Button { text: "Cancel"; clicked => { root.pick-cancel(); } }
+                }
+            }
+
+            // Column headers, one per panel. The container tracks the list's
+            // visible width so the panels line up with the rows below.
+            Rectangle {
+                height: 24px;
+                background: Theme.card-bg;
+                Rectangle {
+                    x: 0px;
+                    width: sbs-list.visible-width;
+                    property <length> half: (self.width - 1px) / 2;
+                    for side[k] in ["Left", "Right"]: HorizontalLayout {
+                        x: k * (parent.half + 1px);
+                        width: parent.half;
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 8px;
+                        Text { horizontal-stretch: 1; text: side; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                        Text { width: 80px; text: "Size"; font-weight: 700; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
+                        Text { width: 150px; text: "Modified"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                    }
+                    Rectangle { x: parent.half; width: 1px; background: Theme.border; }
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                border-width: 1px;
+                border-color: Theme.border;
+                sbs-list := ListView {
+                    for r[i] in root.rows: Rectangle {
+                        height: 24px;
+                        property <length> half: (self.width - 1px) / 2;
+                        // One mouse area per list: plain, Shift and Ctrl/Cmd clicks
+                        // select; a right click opens the item menu.
+                        TouchArea {
+                            x: 0px;
+                            width: parent.half;
+                            pointer-event(e) => {
+                                if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
+                                    root.row-clicked(i, 0, e.modifiers.shift, e.modifiers.control || e.modifiers.meta);
+                                }
+                                if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
+                                    root.ctx-x = self.absolute-position.x + self.mouse-x;
+                                    root.ctx-y = self.absolute-position.y + self.mouse-y;
+                                    root.row-context(i, 0);
+                                    if root.ctx-items.length > 0 { ctx-pop.show(); }
+                                }
+                            }
+                            double-clicked => { root.row-double-clicked(i); }
+                        }
+                        TouchArea {
+                            x: parent.half + 1px;
+                            width: parent.half;
+                            pointer-event(e) => {
+                                if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
+                                    root.row-clicked(i, 1, e.modifiers.shift, e.modifiers.control || e.modifiers.meta);
+                                }
+                                if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
+                                    root.ctx-x = self.absolute-position.x + self.mouse-x;
+                                    root.ctx-y = self.absolute-position.y + self.mouse-y;
+                                    root.row-context(i, 1);
+                                    if root.ctx-items.length > 0 { ctx-pop.show(); }
+                                }
+                            }
+                            double-clicked => { root.row-double-clicked(i); }
+                        }
+                        SideCell {
+                            x: 0px;
+                            width: parent.half;
+                            height: parent.height;
+                            present: r.has-left;
+                            name: r.name;
+                            is-dir: r.left-dir;
+                            expanded: r.expanded;
+                            depth: r.depth;
+                            size: r.left-size;
+                            time: r.left-time;
+                            sel: r.sel-left;
+                            kind: r.kind;
+                            newer: r.newer == 1;
+                            toggle(all) => { root.toggle-dir(i, all); }
+                        }
+                        Rectangle { x: parent.half; width: 1px; height: parent.height; background: Theme.border; }
+                        SideCell {
+                            x: parent.half + 1px;
+                            width: parent.half;
+                            height: parent.height;
+                            present: r.has-right;
+                            name: r.name;
+                            is-dir: r.right-dir;
+                            expanded: r.expanded;
+                            depth: r.depth;
+                            size: r.right-size;
+                            time: r.right-time;
+                            sel: r.sel-right;
+                            kind: r.kind;
+                            newer: r.newer == 2;
+                            toggle(all) => { root.toggle-dir(i, all); }
+                        }
+                    }
+                }
+                if root.rows.length == 0 && !root.busy: Text {
+                    text: "Choose two folders and press Compare.";
+                    color: Theme.muted-text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
             }
         }
 
@@ -361,6 +1113,199 @@ export component MainWindow inherits Window {
                 overflow: elide;
             }
             Text { text: root.busy ? "" : root.summary; color: Theme.muted-text; visible: root.status != ""; }
+        }
+    }
+    }
+
+    // ---- Right-click menu --------------------------------------------------
+    ctx-pop := PopupWindow {
+        x: min(root.ctx-x, root.width - 250px);
+        y: min(root.ctx-y, root.height - self.height - 6px);
+        width: 240px;
+        height: root.ctx-height + 8px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        Rectangle {
+            background: Theme.card-bg;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: 6px;
+            VerticalLayout {
+                padding: 4px;
+                for it in root.ctx-items: CtxRow {
+                    text: it.text;
+                    row-enabled: it.enabled;
+                    separator: it.separator;
+                    activated => {
+                        // Run the action first: closing the popup discards this row.
+                        root.ctx-action(it.id);
+                        ctx-pop.close();
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Confirmation ------------------------------------------------------
+    if root.show-confirm: DialogScrim {
+        dismiss => { root.confirm-no(); }
+        Rectangle {
+            width: 380px;
+            height: confirm-col.preferred-height + 32px;
+            background: Theme.card-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            confirm-col := VerticalBox {
+                padding: 16px;
+                spacing: 10px;
+                Text { text: root.confirm-title; font-size: 18px; font-weight: 700; horizontal-alignment: center; color: Theme.text; wrap: word-wrap; }
+                Text { text: root.confirm-message; color: Theme.text; wrap: word-wrap; }
+                HorizontalBox {
+                    alignment: end;
+                    Button { text: "Cancel"; clicked => { root.confirm-no(); } }
+                    Button { text: root.confirm-ok; primary: true; clicked => { root.confirm-yes(); } }
+                }
+            }
+        }
+    }
+
+    // ---- Rename ------------------------------------------------------------
+    if root.show-rename: DialogScrim {
+        dismiss => { root.rename-cancel(); }
+        Rectangle {
+            width: 420px;
+            height: rename-col.preferred-height + 32px;
+            background: Theme.card-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            rename-col := VerticalBox {
+                padding: 16px;
+                spacing: 10px;
+                Text { text: "Rename"; font-size: 18px; font-weight: 700; horizontal-alignment: center; color: Theme.text; }
+                Text { text: root.rename-title; color: Theme.muted-text; overflow: elide; }
+                ClipField {
+                    text <=> root.rename-text;
+                    edit-op: root.edit-op;
+                    edit-serial: root.edit-serial;
+                    accepted => { root.rename-ok(); }
+                }
+                if root.rename-error != "": Text { text: root.rename-error; color: Theme.error-text; wrap: word-wrap; }
+                HorizontalBox {
+                    alignment: end;
+                    Button { text: "Cancel"; clicked => { root.rename-cancel(); } }
+                    Button { text: "Rename"; primary: true; clicked => { root.rename-ok(); } }
+                }
+            }
+        }
+    }
+
+    // ---- Filter editor ----------------------------------------------------
+    if root.show-filter-edit: DialogScrim {
+        dismiss => { }
+        Rectangle {
+            width: min(root.width - 40px, 700px);
+            height: min(root.height - 40px, 600px);
+            background: Theme.card-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Text { text: root.fe-title; font-size: 18px; font-weight: 700; horizontal-alignment: center; color: Theme.text; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Name"; vertical-alignment: center; color: Theme.text; font-weight: 700; }
+                    ClipField {
+                        horizontal-stretch: 1;
+                        placeholder-text: "Filter name";
+                        text <=> root.fe-name;
+                        edit-op: root.edit-op;
+                        edit-serial: root.edit-serial;
+                    }
+                }
+                Text {
+                    text: "One pattern per line. A name without a slash matches at any depth. * and ? are wildcards.";
+                    color: Theme.muted-text;
+                    wrap: word-wrap;
+                }
+                GridLayout {
+                    spacing: 12px;
+                    vertical-stretch: 1;
+                    Row {
+                        PatternBox {
+                            label: "Include files:";
+                            icon: @image-url("icons/include-files.svg");
+                            tint: Theme.fg-right;
+                            text <=> root.fe-include-files;
+                            edit-op: root.edit-op;
+                            edit-serial: root.edit-serial;
+                        }
+                        PatternBox {
+                            label: "Exclude files:";
+                            icon: @image-url("icons/exclude-files.svg");
+                            tint: Theme.fg-error;
+                            text <=> root.fe-exclude-files;
+                            edit-op: root.edit-op;
+                            edit-serial: root.edit-serial;
+                        }
+                    }
+                    Row {
+                        PatternBox {
+                            label: "Include folders:";
+                            icon: @image-url("icons/include-folders.svg");
+                            tint: Theme.fg-right;
+                            text <=> root.fe-include-folders;
+                            edit-op: root.edit-op;
+                            edit-serial: root.edit-serial;
+                        }
+                        PatternBox {
+                            label: "Exclude folders:";
+                            icon: @image-url("icons/exclude-folders.svg");
+                            tint: Theme.fg-error;
+                            text <=> root.fe-exclude-folders;
+                            edit-op: root.edit-op;
+                            edit-serial: root.edit-serial;
+                        }
+                    }
+                }
+                CheckBox { text: "Show hidden files"; checked <=> root.fe-show-hidden; }
+                if root.fe-error != "": Text { text: root.fe-error; color: Theme.error-text; wrap: word-wrap; }
+                if root.fe-confirm-delete: HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Delete this filter?"; vertical-alignment: center; color: Theme.error-text; font-weight: 700; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "Keep"; clicked => { root.fe-confirm-delete = false; } }
+                    Button { text: "Delete"; clicked => { root.filter-delete(); } }
+                }
+                if !root.fe-confirm-delete: HorizontalLayout {
+                    spacing: 8px;
+                    Button { text: "Clear"; clicked => { root.filter-clear(); } }
+                    if root.fe-can-delete: Button { text: "Delete…"; clicked => { root.fe-confirm-delete = true; } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "Cancel"; clicked => { root.filter-cancel(); } }
+                    Button { text: "Save"; primary: true; clicked => { root.filter-save(); } }
+                }
+            }
+        }
+    }
+
+    // ---- Drag-and-drop target highlight ----------------------------------
+    if root.drop-hover != 0: Rectangle {
+        x: root.drop-hover == 1 ? 0px : root.width / 2;
+        y: 40px;
+        width: root.width / 2;
+        height: root.height - 40px;
+        Rectangle { background: Theme.accent; opacity: 0.18; }
+        Rectangle { border-width: 3px; border-color: Theme.accent; }
+        Text {
+            text: root.drop-hover == 1 ? "Drop to set the left side" : "Drop to set the right side";
+            font-size: 20px;
+            font-weight: 700;
+            color: Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
         }
     }
 
@@ -586,7 +1531,7 @@ export component MainWindow inherits Window {
     if root.show-settings: DialogScrim {
         dismiss => { root.settings-cancel(); }
         Rectangle {
-            width: 400px;
+            width: 560px;
             height: set-col.preferred-height + 32px;
             background: Theme.card-bg;
             border-radius: 10px;
@@ -632,12 +1577,33 @@ export component MainWindow inherits Window {
                     }
                 }
                 CheckBox {
-                    text: "Show hidden files";
-                    checked <=> root.settings-show-hidden;
-                }
-                CheckBox {
                     text: "Move deleted files to the Trash";
                     checked <=> root.settings-use-trash;
+                }
+                Text {
+                    text: "Highlight colors (" + (root.settings-theme-index == 1 ? "Dark" : "Light") + " theme)";
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+                GridLayout {
+                    spacing: 8px;
+                    for hl[i] in root.highlight-rows: HlCell {
+                        row: floor(i / 2);
+                        col: mod(i, 2);
+                        label: hl.label;
+                        swatch: hl.color;
+                        hex: hl.hex;
+                        presets: root.highlight-presets;
+                        edit-op: root.edit-op;
+                        edit-serial: root.edit-serial;
+                        hex-edited(t) => { root.highlight-hex-edited(i, t); }
+                        picked(h) => { root.highlight-picked(i, h); }
+                    }
+                }
+                HorizontalBox {
+                    padding: 0px;
+                    alignment: start;
+                    Button { text: "Reset colors"; clicked => { root.highlight-reset(); } }
                 }
                 HorizontalBox {
                     alignment: end;

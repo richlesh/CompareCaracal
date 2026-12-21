@@ -8,6 +8,9 @@
 )]
 
 mod app;
+mod colors;
+mod dnd;
+mod filters;
 mod license;
 mod license_mgr;
 #[cfg(target_os = "linux")]
@@ -16,6 +19,7 @@ mod linux_theme;
 mod macos_theme;
 #[cfg(target_os = "macos")]
 mod menu_macos;
+mod selection;
 mod sys_colors;
 #[cfg(target_os = "windows")]
 mod win_theme;

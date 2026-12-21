@@ -4,6 +4,7 @@
 //! by the GUI and the command-line tool.
 
 pub mod compare;
+pub mod fileops;
 pub mod filter;
 pub mod hash;
 pub mod merge;

@@ -1,0 +1,164 @@
+# CompareCaracal
+
+A cross-platform folder and file compare, merge and sync utility built in Rust
+with [Slint](https://slint.dev/).
+
+CompareCaracal is built on the Glowing Cat Software app template: it ships the
+shared chrome and dialogs (About, startup Splash / donation nag, License Key,
+and Settings) along with the licensing, theming, and packaging machinery. The
+compare, diff, merge and sync logic lives in a UI-free `core` crate that the
+GUI and the command-line tool share.
+
+Version: 1.0.0
+
+Platforms: Linux (x64, arm64), Windows (x64, arm64) and macOS (arm64).
+
+## Features
+
+- **Folder compare** — recursive, side by side, with a status for every item
+  (same, different, left only, right only, type differs). Differing files show
+  which side is newer. Folders collapse and expand.
+  - **Compare by** size and modified time (fast, with a timestamp tolerance for
+    FAT and network shares), BLAKE3 content hash, or byte for byte.
+  - **Named filters**: save sets of include/exclude patterns for files and
+    folders (plus a "show hidden files" option) and switch between them from the
+    funnel button in the toolbar. The active filter's name sits beside the
+    funnel; Add… and Edit… open the editor.
+  - **View filter**: toolbar buttons for all, differences, left only, right
+    only and identical.
+  - **Streaming and cancellable**: scanning and content checks run on worker
+    threads with progress and a Cancel button.
+- **Text diff** — double-click a file to open a side-by-side diff with
+  character-level highlights inside changed lines, synchronized scrolling, and
+  Previous / Next Difference. Options to ignore leading/trailing or all
+  whitespace and letter case.
+- **Merge** — copy a single difference left or right with the `»` / `«` buttons,
+  then Save Left / Save Right. Undo is available, and closing a window with
+  unsaved changes asks first. Line endings and the final newline of the
+  destination are preserved. Files that are not valid UTF-8 open read-only so
+  they cannot be damaged.
+- **Synchronize** — mirror (either direction), update (copy new and newer
+  files, never delete) or two-way. The Sync dialog shows every action first and
+  lets you deselect items. Copies go through a temporary file and an atomic
+  rename and keep the modified time and permissions. Deleted items go to the
+  Trash by default; folders are removed only when empty.
+- **Command line** — the same engine without the window (see below).
+- **Theming** that follows the OS accent color, with Light and Dark themes and
+  a selectable font size.
+
+## Command line
+
+```bash
+comparecaracal compare <left> <right> [--mode metadata|hash|bytes]
+                       [--include GLOB]... [--exclude GLOB]... [--hidden]
+                       [--exclude-file GLOB]... [--include-folder GLOB]...
+                       [--exclude-folder GLOB]...
+                       [--tolerance SECONDS] [--all] [--json]
+comparecaracal diff <left-file> <right-file> [--ignore-space exact|trim|all]
+                       [--ignore-case] [--context N]
+comparecaracal sync <left> <right> --sync mirror-ltr|mirror-rtl|update-ltr|update-rtl|two-way
+                       [--dry-run] [--yes] [--permanent]
+```
+
+Exit status: `0` no differences, `1` differences found (or some sync actions
+failed), `2` error. `sync` asks for confirmation unless `--yes` or `--dry-run`
+is given, and refuses to change files when it has no terminal to ask on.
+
+The GUI also accepts two paths: `comparecaracal-gui <left> <right>` compares two
+folders or opens the diff for two files.
+
+## Workspace layout
+
+```
+CompareCaracal/
+├── Cargo.toml            # workspace (members: core, cli, gui, launch)
+├── Cross.toml            # aarch64 Linux cross-build config
+├── .cargo/config.toml    # static CRT on Windows
+├── core/                 # compare / diff / merge / sync engine (no UI)
+│   └── src/
+│       ├── compare.rs     # folder comparison and result model
+│       ├── scan.rs        # directory walker
+│       ├── filter.rs      # include / exclude globs, hidden files
+│       ├── hash.rs        # BLAKE3 hashing, byte comparison
+│       ├── textdiff.rs    # side-by-side line diff + intra-line ranges
+│       ├── merge.rs       # copy a difference, atomic text save
+│       └── sync.rs        # plan builder + executor
+├── cli/                  # `comparecaracal` command-line tool
+├── gui/                  # the Slint desktop app
+│   ├── build.rs          # compiles ui/app.slint; Windows icon/version resource
+│   ├── app_icon.rc       # Windows icon resource script
+│   ├── ui/app.slint      # main window, sync dialog, About/Splash/License/Settings
+│   ├── ui/diff.slint     # side-by-side text diff window
+│   ├── ui/theme.slint    # Theme global (incl. diff colors) + shared widgets
+│   └── src/
+│       ├── main.rs
+│       ├── app.rs         # controller: compare, diff windows, sync, dialogs
+│       ├── menu_macos.rs  # native macOS menu bar (muda)
+│       ├── license.rs     # HMAC salt (git-ignored secret)
+│       ├── license_mgr.rs # license validation + persisted Settings
+│       ├── sys_colors.rs  # cross-platform OS accent/font-size reader
+│       ├── macos_theme.rs / win_theme.rs / linux_theme.rs
+│       └── resources/     # app_icon.png / .ico / .icns / _256.png
+├── launch/               # macOS launcher shim (Open-With forwarding)
+├── packaging/            # .desktop, entitlements, macOS bundle, Windows installer
+├── PLAN.md               # design notes and roadmap
+└── .github/workflows/    # CI + multi-platform signed Release
+```
+
+## Building
+
+```bash
+cargo build --workspace
+cargo run -p comparecaracal-gui
+cargo run -p comparecaracal-cli -- compare <left> <right>
+```
+
+### Linux build dependencies
+
+```bash
+sudo apt-get install -y build-essential libfontconfig-dev \
+  libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+  libgl1-mesa-dev libxkbcommon-dev
+```
+
+## Testing
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+## Licensing
+
+License keys are derived from the user's email with an HMAC:
+
+```
+key = HMAC-SHA256(LICENSE_SALT, email.lowercase().trim())
+        -> hex, first 16 chars, uppercased, grouped XXXX-XXXX-XXXX-XXXX
+```
+
+The salt lives in `gui/src/license.rs`, which is **git-ignored** (a secret).
+On a fresh clone / in CI, `gui/build.rs` regenerates it from the `LICENSE_SALT`
+environment variable (or a placeholder, so the crate still compiles). The key
+generator script, `generate_license_key.py`, is also git-ignored and kept local.
+
+Settings (including the saved license, theme, font size, default compare mode,
+hidden-file and Trash options, and recent comparisons) persist to
+`~/.config/glowingcat/comparecaracal-settings.json`.
+
+## Packaging
+
+- **macOS**: `packaging/macos_bundle.sh <target> <out-dir>` builds a signed
+  `.app` + `.dmg` (arm64). The command-line tool is inside the app at
+  `Contents/Resources/bin/comparecaracal`.
+- **Windows**: `packaging/windows/comparecaracal.iss` (Inno Setup) builds an
+  installer that includes the command-line tool, with an optional PATH entry.
+- **Linux**: `cargo deb` / `cargo generate-rpm` using the metadata in
+  `gui/Cargo.toml`. Both packages install `comparecaracal` and
+  `comparecaracal-gui`.
+
+The GitHub `Release` workflow builds, signs, and publishes all of the above.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

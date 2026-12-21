@@ -599,7 +599,7 @@ mod tests {
         let f = fx();
         put(&f.r, "d/hidden_by_filter.o", "x", 1000);
         let mut opts = CompareOptions::default();
-        opts.filter.exclude.push("*.o".into());
+        opts.filter.exclude_files.push("*.o".into());
         let res = compare_dirs(&f.l, &f.r, &opts, &CancelToken::new(), &|_| {}).unwrap();
         let plan = build_plan(&res, SyncMode::Mirror { from: Side::Left });
         let rep = execute(

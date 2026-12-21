@@ -23,48 +23,65 @@ export global Theme {
     out property <brush> hover-row: dark ? #ffffff14 : #00000010;
     out property <brush> error-text: dark ? #e0a0a0 : #b00020;
     out property <brush> placeholder-text: dark ? #999999 : #888888;
-    // System selection/highlight colors. The controller reads the real OS
-    // colors and pushes them in here so the whole UI matches the user's chosen
-    // accent/highlight color. When `has-sys-colors` is false we fall back to
-    // Slint's Palette defaults.
-    in property <bool> has-sys-colors: false;
-    in property <brush> sys-highlight: #808080;
-    in property <brush> sys-highlight-text: #ffffff;
-    in property <brush> sys-accent: #808080;
+    // The user's Highlight color (Settings > Highlight colors): checked
+    // buttons, selected list rows and selected text all use it. The Rust
+    // controller sets it; the values here are the defaults.
+    in property <brush> highlight: #0000ff;
+    // Text that stays readable on the highlight.
+    in property <brush> highlight-text: #ffffff;
 
-    out property <brush> highlight: has-sys-colors ? sys-highlight : Palette.selection-background;
-    out property <brush> highlight-text: has-sys-colors ? sys-highlight-text : Palette.selection-foreground;
-    // Accent used for filled indicators.
+    // System accent color, used for focus rings and similar accents. The
+    // controller reads the real OS color and pushes it in here. When
+    // `has-sys-colors` is false we fall back to Slint's Palette defaults.
+    in property <bool> has-sys-colors: false;
+    in property <brush> sys-accent: #808080;
     out property <brush> accent: has-sys-colors ? sys-accent : Palette.selection-background;
 
     // ---- Compare colors ------------------------------------------------
+    // The Rust controller overwrites these from the user's highlight colors
+    // (Settings); the values here are only the defaults used before that.
+    // Folder-view row tints and status text colors.
+    in property <brush> row-bg-different: dark ? #e3b34128 : #f2c20038;
+    in property <brush> row-bg-left: dark ? #58a6ff28 : #1f6feb38;
+    in property <brush> row-bg-right: dark ? #3fb95028 : #2da44e38;
+    in property <brush> row-bg-mismatch: dark ? #f0883e28 : #f9731638;
+    in property <brush> row-bg-error: dark ? #f8514928 : #da363338;
+    in property <brush> fg-different: dark ? #eac666 : #856d00;
+    in property <brush> fg-left: dark ? #79b8ff : #0a3d8f;
+    in property <brush> fg-right: dark ? #7ee787 : #196632;
+    in property <brush> fg-mismatch: dark ? #f4ab70 : #8a3f0c;
+    in property <brush> fg-error: dark ? #f9857f : #781d1b;
+    // Text-diff line tints and the highlight for changed characters.
+    in property <brush> line-bg-different: dark ? #e3b34147 : #f2c20059;
+    in property <brush> line-bg-left: dark ? #58a6ff47 : #1f6feb59;
+    in property <brush> line-bg-right: dark ? #3fb95047 : #2da44e59;
+    in property <brush> diff-changed-strong: dark ? #d29922ad : #ffc107ad;
+
     // Row tints for the folder view, keyed by status kind:
     // 0 identical, 1 different, 2 left only, 3 right only, 4 type differs, 5 error.
     public pure function status-bg(kind: int) -> brush {
-        if kind == 1 { return dark ? #5a45001f : #ffd54a40; }
-        if kind == 2 { return dark ? #1f6feb26 : #1f6feb1c; }
-        if kind == 3 { return dark ? #2ea04326 : #2ea0431c; }
-        if kind == 4 { return dark ? #c2410c33 : #f9731640; }
-        if kind == 5 { return dark ? #da363333 : #da36332e; }
+        if kind == 1 { return row-bg-different; }
+        if kind == 2 { return row-bg-left; }
+        if kind == 3 { return row-bg-right; }
+        if kind == 4 { return row-bg-mismatch; }
+        if kind == 5 { return row-bg-error; }
         return transparent;
     }
     public pure function status-fg(kind: int) -> brush {
-        if kind == 1 { return dark ? #f2cc60 : #8a6100; }
-        if kind == 2 { return dark ? #79b8ff : #0b5cd5; }
-        if kind == 3 { return dark ? #7ee787 : #1a7f37; }
-        if kind == 4 { return dark ? #ffa657 : #b34700; }
-        if kind == 5 { return error-text; }
+        if kind == 1 { return fg-different; }
+        if kind == 2 { return fg-left; }
+        if kind == 3 { return fg-right; }
+        if kind == 4 { return fg-mismatch; }
+        if kind == 5 { return fg-error; }
         return muted-text;
     }
-    // Text diff: whole-row tints and stronger intra-line highlights.
-    // Row kinds: 0 equal, 1 changed, 2 left only, 3 right only.
+    // Text diff: whole-row tints. Row kinds: 0 equal, 1 changed, 2 left only, 3 right only.
     public pure function diff-bg(kind: int) -> brush {
-        if kind == 1 { return dark ? #5a450040 : #ffd54a50; }
-        if kind == 2 { return dark ? #da363340 : #ff818266; }
-        if kind == 3 { return dark ? #2ea04340 : #4ac26b55; }
+        if kind == 1 { return line-bg-different; }
+        if kind == 2 { return line-bg-left; }
+        if kind == 3 { return line-bg-right; }
         return transparent;
     }
-    out property <brush> diff-changed-strong: dark ? #bb8009aa : #ffc107b0;
     out property <brush> diff-filler: dark ? #ffffff08 : #00000008;
     out property <brush> gutter-text: dark ? #7d8590 : #8c959f;
 }
@@ -172,3 +189,63 @@ export component ClipField inherits Rectangle {
     }
 }
 
+
+// A multi-line text box with the same clipboard routing as ClipField (the Edit
+// menu bumps `edit-serial`; the focused box performs `edit-op`). It scrolls
+// vertically and keeps the caret in view.
+export component ClipArea inherits Rectangle {
+    in-out property <string> text <=> ti.text;
+    in property <int> edit-op;
+    in property <int> edit-serial;
+
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: ti.has-focus ? Theme.accent : Theme.border;
+    background: Theme.window-bg;
+    forward-focus: ti;
+    clip: true;
+
+    changed edit-serial => {
+        if ti.has-focus {
+            if root.edit-op == 1 { ti.cut(); }
+            if root.edit-op == 2 { ti.copy(); }
+            if root.edit-op == 3 { ti.paste(); }
+            if root.edit-op == 4 { ti.select-all(); }
+        }
+    }
+
+    fl := Flickable {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        content-height: max(self.height, ti.preferred-height + 12px);
+        content-width: self.width;
+        ContextMenuArea {
+            Menu {
+                MenuItem { title: "Cut"; activated => { ti.cut(); } }
+                MenuItem { title: "Copy"; activated => { ti.copy(); } }
+                MenuItem { title: "Paste"; activated => { ti.paste(); } }
+                MenuItem { title: "Select All"; activated => { ti.select-all(); } }
+            }
+            ti := TextInput {
+                x: 8px;
+                y: 6px;
+                width: fl.width - 16px;
+                single-line: false;
+                wrap: no-wrap;
+                color: Theme.text;
+                font-size: 13px;
+                selection-background-color: Theme.highlight;
+                selection-foreground-color: Theme.highlight-text;
+                cursor-position-changed(pos) => {
+                    if pos.y + fl.content-y < 0px {
+                        fl.content-y = -pos.y;
+                    } else if pos.y + 20px + fl.content-y > fl.height {
+                        fl.content-y = -(pos.y + 20px - fl.height);
+                    }
+                }
+            }
+        }
+    }
+}

@@ -7,7 +7,15 @@
 fn main() {
     // Compile the Slint UI (ui/app.slint) into Rust code included by main.rs.
     println!("cargo:rerun-if-changed=ui");
-    slint_build::compile("ui/app.slint").expect("compile ui/app.slint");
+    // Embed the SVG icons in the binary so they do not depend on the build
+    // machine's file paths.
+    // Debug builds (which `cargo test` uses) also keep element debug info so the
+    // UI tests can find elements by label and send them mouse events.
+    let debug_build = std::env::var("PROFILE").is_ok_and(|p| p == "debug");
+    let config = slint_build::CompilerConfiguration::new()
+        .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles)
+        .with_debug_info(debug_build);
+    slint_build::compile_with_config("ui/app.slint", config).expect("compile ui/app.slint");
 
     // Re-run if the icon or resource script changes.
     println!("cargo:rerun-if-changed=app_icon.rc");
