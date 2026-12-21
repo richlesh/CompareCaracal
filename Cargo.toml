@@ -42,7 +42,7 @@ tempfile = "3"
 clap = { version = "4", features = ["derive"] }
 # Native file/folder dialogs (GUI)
 trash = "5"
-rfd = { version = "0.15", default-features = false }
+rfd = "0.15"
 
 # Internal
 comparecaracal-core = { path = "core" }
