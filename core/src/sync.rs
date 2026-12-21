@@ -459,7 +459,10 @@ fn copy_atomic(
             fs::remove_file(dst).map_err(|e| Error::io(dst, e))?;
         }
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, dst).map_err(|e| Error::io(dst, e))?;
+        {
+            std::os::unix::fs::symlink(&target, dst).map_err(|e| Error::io(dst, e))?;
+            return Ok(0);
+        }
         #[cfg(not(unix))]
         {
             let _ = target;
@@ -468,7 +471,6 @@ fn copy_atomic(
                 src.display()
             )));
         }
-        return Ok(0);
     }
 
     let name = dst
