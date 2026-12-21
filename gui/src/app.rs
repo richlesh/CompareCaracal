@@ -1616,7 +1616,7 @@ fn start_deep_jobs(ctrl: &Ctrl, w: &MainWindow, mode: CompareMode, jobs: Vec<Con
                     let _ = tx.send(Msg::DeepProgress {
                         gen,
                         started,
-                        current: job.rel.display().to_string(),
+                        current: base_name(&job.rel),
                     });
                 }
             },
@@ -2954,7 +2954,7 @@ fn transfer_message(kind: OpKind, rep: &Report, dest: &str) -> String {
         return format!(
             "{done} {what}{size}; {} failed. First: {}: {e}",
             rep.failed.len(),
-            p.display()
+            base_name(p)
         );
     }
     if rep.files + rep.folders == 0 {
@@ -2989,7 +2989,7 @@ fn delete_message(rep: &fileops::RemoveReport, trash: bool) -> String {
         return format!(
             "{done} {what}{rest}; {} could not be deleted. First: {}: {e}",
             rep.failed.len(),
-            p.display()
+            base_name(p)
         );
     }
     if rep.files + rep.folders == 0 {
@@ -4326,7 +4326,7 @@ mod tests {
         };
         let m = transfer_message(OpKind::Copy, &failed, "right");
         assert!(
-            m.contains("Copied 3 files; 1 failed. First: a/b.txt: denied"),
+            m.contains("Copied 3 files; 1 failed. First: b.txt: denied"),
             "{m}"
         );
     }
@@ -5223,11 +5223,11 @@ mod ui_tests {
             .send(Msg::DeepProgress {
                 gen,
                 started: 2,
-                current: "docs/readme.txt".into(),
+                current: "readme.txt".into(),
             })
             .unwrap();
         drain_messages(&h.ctrl, &h.w, &h.rx);
-        assert_eq!(h.w.get_deep_text(), "Comparing 2 of 5: docs/readme.txt");
+        assert_eq!(h.w.get_deep_text(), "Comparing 2 of 5: readme.txt");
         // A message from a replaced check is ignored.
         h.ctrl
             .borrow()
@@ -5239,7 +5239,7 @@ mod ui_tests {
             })
             .unwrap();
         drain_messages(&h.ctrl, &h.w, &h.rx);
-        assert_eq!(h.w.get_deep_text(), "Comparing 2 of 5: docs/readme.txt");
+        assert_eq!(h.w.get_deep_text(), "Comparing 2 of 5: readme.txt");
     }
 
     #[test]
@@ -6349,5 +6349,10 @@ mod ui_tests {
         h.w.invoke_clear_hash_cache();
         assert!(h.w.get_settings_cache_info().starts_with("0 "));
         assert_eq!(h.ctrl.borrow().hash_cache.as_ref().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn the_content_check_names_only_the_base_file() {
+        assert_eq!(base_name(Path::new("docs/deep/readme.txt")), "readme.txt");
     }
 }
