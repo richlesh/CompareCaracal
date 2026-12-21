@@ -4923,7 +4923,7 @@ mod ui_tests {
             .find_all()
             .iter()
             .filter_map(|e| e.accessible_value().map(|v| v.to_string()))
-            .filter(|v| v.contains('/'))
+            .filter(|v| v.contains(std::path::MAIN_SEPARATOR))
             .fold(Vec::new(), |mut acc: Vec<String>, v| {
                 // The same box can be reported more than once.
                 if !acc.contains(&v) {
@@ -4977,14 +4977,14 @@ mod ui_tests {
         assert!(!entry.is_empty(), "popup not showing");
         entry[0].invoke_accessible_default_action();
         settle(&h);
-        let deep = h.l.join("dir/deep").to_string_lossy().into_owned();
+        let deep = h.l.join("dir").join("deep").to_string_lossy().into_owned();
         assert_eq!(h.w.get_left_path().as_str(), deep);
         assert_eq!(
             displayed_paths(&h),
             vec![deep, h.r.to_string_lossy().into_owned()]
         );
         let result = h.ctrl.borrow().result.clone().unwrap();
-        assert_eq!(result.left_root, h.l.join("dir/deep"));
+        assert_eq!(result.left_root, h.l.join("dir").join("deep"));
         // The list now shows the contents of the new base.
         assert!(h.w.get_rows().iter().any(|r| r.name == "z.txt"));
     }
@@ -5381,7 +5381,7 @@ mod ui_tests {
             "{names}"
         );
         assert!(
-            !names.contains("big/"),
+            !names.contains("big/") && !names.contains("big\\"),
             "only the file name belongs in the status: {names}"
         );
         // The bar fills, and the last report is complete.
