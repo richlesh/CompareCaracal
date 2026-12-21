@@ -127,3 +127,48 @@ fn sync_dry_run_then_yes() {
     );
     assert_eq!(fs::read_to_string(r.join("a.txt")).unwrap(), "x");
 }
+
+#[test]
+fn hash_mode_remembers_hashes_and_clear_cache_forgets_them() {
+    let (d, l, r) = trees();
+    let db = d.path().join("cache").join("h.sqlite3");
+    fs::write(l.join("a.txt"), "same").unwrap();
+    fs::write(r.join("a.txt"), "same").unwrap();
+    let hash = |extra: &[&str]| {
+        bin()
+            .env("COMPARECARACAL_CACHE_DB", &db)
+            .args(["compare", "--mode", "hash"])
+            .args(extra)
+            .arg(&l)
+            .arg(&r)
+            .output()
+            .unwrap()
+    };
+    // --no-cache never creates the database.
+    assert_eq!(hash(&["--no-cache"]).status.code(), Some(0));
+    assert!(!db.exists());
+    assert_eq!(hash(&[]).status.code(), Some(0));
+    assert!(db.exists());
+    let out = bin()
+        .env("COMPARECARACAL_CACHE_DB", &db)
+        .arg("clear-cache")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("cleared 2 "),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    // Metadata mode never touches the cache.
+    let (d2, _, _) = trees();
+    let db2 = d2.path().join("m.sqlite3");
+    bin()
+        .env("COMPARECARACAL_CACHE_DB", &db2)
+        .args(["compare"])
+        .arg(&l)
+        .arg(&r)
+        .output()
+        .unwrap();
+    assert!(!db2.exists());
+}

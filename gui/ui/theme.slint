@@ -158,12 +158,20 @@ export component ClipField inherits Rectangle {
     border-color: ti.has-focus ? Theme.accent : Theme.border;
     background: Theme.window-bg;
     forward-focus: ti;
+    clip: true;
 
     Text {
         x: 8px;
         vertical-alignment: center;
         text: (ti.text == "" && ti.preedit-text == "") ? root.placeholder-text : "";
         color: Theme.placeholder-text;
+    }
+
+    // A programmatic change (Browse, up, swap…) shows the start of the new text.
+    changed text => {
+        if !ti.has-focus {
+            fl.content-x = 0px;
+        }
     }
 
     ContextMenuArea {
@@ -173,18 +181,34 @@ export component ClipField inherits Rectangle {
             MenuItem { title: "Paste"; activated => { ti.paste(); } }
             MenuItem { title: "Select All"; activated => { ti.select-all(); } }
         }
-        ti := TextInput {
-            x: 8px;
-            width: parent.width - 16px;
-            height: 100%;
-            vertical-alignment: center;
-            single-line: true;
-            color: Theme.text;
-            selection-background-color: Theme.highlight;
-            selection-foreground-color: Theme.highlight-text;
-            input-type: root.password ? InputType.password : InputType.text;
-            accepted => { root.accepted(); }
-            edited => { root.edited(); }
+        // The text can be longer than the box: it sits in a Flickable that
+        // scrolls sideways to keep the caret in view while typing or moving it.
+        fl := Flickable {
+            width: root.width;
+            height: root.height;
+            interactive: false;
+            content-width: max(self.width, ti.x + ti.width + 8px);
+            ti := TextInput {
+                x: 8px;
+                width: max(fl.width - 16px, self.preferred-width + 8px);
+                height: fl.height;
+                vertical-alignment: center;
+                single-line: true;
+                color: Theme.text;
+                selection-background-color: Theme.highlight;
+                selection-foreground-color: Theme.highlight-text;
+                input-type: root.password ? InputType.password : InputType.text;
+                accepted => { root.accepted(); }
+                edited => { root.edited(); }
+                cursor-position-changed(pos) => {
+                    // Keep the caret inside the visible part of the box.
+                    if ti.x + pos.x + fl.content-x < 8px {
+                        fl.content-x = min(0px, -(ti.x + pos.x - 8px));
+                    } else if ti.x + pos.x + fl.content-x > fl.width - 14px {
+                        fl.content-x = -(ti.x + pos.x - (fl.width - 14px));
+                    }
+                }
+            }
         }
     }
 }

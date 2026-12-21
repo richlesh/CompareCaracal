@@ -7,6 +7,7 @@ pub mod compare;
 pub mod fileops;
 pub mod filter;
 pub mod hash;
+pub mod hashcache;
 pub mod merge;
 pub mod scan;
 pub mod sync;
@@ -16,7 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub use compare::{
-    compare_dirs, CompareMode, CompareOptions, DiffEntry, DiffResult, Newer, Progress, Status,
+    compare_dirs, run_content_jobs, CompareMode, CompareOptions, ContentJob, DiffEntry, DiffResult,
+    Newer, Progress, Status,
 };
 pub use filter::Filter;
 pub use scan::{EntryKind, Meta};

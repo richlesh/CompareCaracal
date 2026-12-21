@@ -97,9 +97,20 @@ pub struct Settings {
     /// Default compare method: "Metadata" (size and time), "Hash" or "Bytes".
     #[serde(default = "default_compare_mode")]
     pub compare_mode: String,
+    /// The key that, held with a left click, opens the item menu like a right
+    /// click: "none", "control", "alt" or "meta" (Option and Command on a Mac).
+    #[serde(default = "default_context_modifier")]
+    pub context_modifier: String,
+    /// Skip the notice that hash and byte-by-byte comparisons can take longer.
+    #[serde(default)]
+    pub skip_slow_warning: bool,
     /// Move deleted files to the OS trash instead of removing them.
     #[serde(default = "default_true")]
     pub use_trash: bool,
+    /// Remember file hashes between comparisons so Hash mode skips unchanged
+    /// files. Off means the cache is neither read nor written.
+    #[serde(default = "default_true")]
+    pub use_hash_cache: bool,
     /// Folder view: "Unified" (one tree) or "SideBySide" (left and right panels).
     #[serde(default = "default_view_mode")]
     pub view_mode: String,
@@ -127,6 +138,17 @@ pub struct Settings {
 
 fn default_compare_mode() -> String {
     "Metadata".to_string()
+}
+
+/// A Mac's one-button mouse opens menus with Control-click, so that is the
+/// default there; elsewhere there is a right button.
+fn default_context_modifier() -> String {
+    if cfg!(target_os = "macos") {
+        "control"
+    } else {
+        "none"
+    }
+    .to_string()
 }
 
 fn default_view_mode() -> String {
@@ -222,6 +244,19 @@ fn settings_home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Where the hash cache database lives.
+pub fn hash_cache_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(h) = TEST_HOME.with(|t| t.borrow().clone()) {
+        return Some(
+            h.join(".cache")
+                .join("glowingcat")
+                .join("comparecaracal-hashes.sqlite3"),
+        );
+    }
+    comparecaracal_core::hashcache::SqliteHashCache::default_path()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         // Deserializing an empty object applies every field's serde default.
@@ -252,6 +287,31 @@ impl Settings {
             1 => "Hash",
             2 => "Bytes",
             _ => "Metadata",
+        }
+        .to_string()
+    }
+
+    /// Menu-key choice as the UI index: 0 none, 1 control, 2 alt/option,
+    /// 3 meta (Windows key or Command). Unknown values fall back to the default.
+    pub fn context_modifier_index(&self) -> i32 {
+        match self.context_modifier.to_ascii_lowercase().as_str() {
+            "none" => 0,
+            "control" => 1,
+            "alt" => 2,
+            "meta" => 3,
+            _ => match default_context_modifier().as_str() {
+                "control" => 1,
+                _ => 0,
+            },
+        }
+    }
+
+    pub fn context_modifier_from_index(i: i32) -> String {
+        match i {
+            1 => "control",
+            2 => "alt",
+            3 => "meta",
+            _ => "none",
         }
         .to_string()
     }
@@ -387,6 +447,37 @@ mod tests {
         assert!(s.is_licensed());
         assert!((0..20).all(|_| !s.register_use(NAG_EVERY)));
         assert_eq!(s.use_count, 20);
+    }
+
+    #[test]
+    fn menu_key_setting_maps_to_the_ui_and_back() {
+        let default = Settings::default();
+        let want = if cfg!(target_os = "macos") { 1 } else { 0 };
+        assert_eq!(
+            default.context_modifier_index(),
+            want,
+            "Control on a Mac, off elsewhere"
+        );
+        for i in 0..4 {
+            let s = Settings {
+                context_modifier: Settings::context_modifier_from_index(i),
+                ..Settings::default()
+            };
+            assert_eq!(s.context_modifier_index(), i);
+        }
+        assert_eq!(Settings::context_modifier_from_index(1), "control");
+        assert_eq!(Settings::context_modifier_from_index(2), "alt");
+        assert_eq!(Settings::context_modifier_from_index(3), "meta");
+        assert_eq!(Settings::context_modifier_from_index(99), "none");
+        // An unrecognized value in the file falls back to the default.
+        let bogus = Settings {
+            context_modifier: "sideways".into(),
+            ..Settings::default()
+        };
+        assert_eq!(bogus.context_modifier_index(), want);
+        // Old settings files without the field get the default.
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.context_modifier_index(), want);
     }
 
     #[test]

@@ -10,15 +10,16 @@
 //! threads.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
-use comparecaracal_core::compare::{Phase, Progress};
+use comparecaracal_core::compare::{Phase, Progress, Refreshed};
 use comparecaracal_core::fileops;
+use comparecaracal_core::hashcache::{HashCache, SqliteHashCache, DEFAULT_MAX_ENTRIES};
 use comparecaracal_core::sync::{
     build_plan, execute, summarize, Action, ActionKind, DeleteMode, ExecOptions, ExecProgress,
     Report, Side, SyncMode,
@@ -27,8 +28,8 @@ use comparecaracal_core::textdiff::{
     diff_text, looks_binary, RowKind, TextDiff, TextDiffOptions, Whitespace,
 };
 use comparecaracal_core::{
-    compare_dirs, CancelToken, CompareMode, CompareOptions, DiffResult, EntryKind, Filter, Meta,
-    Newer, Status,
+    compare_dirs, run_content_jobs, CancelToken, CompareMode, CompareOptions, ContentJob,
+    DiffResult, EntryKind, Filter, Meta, Newer, Status,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedPixelBuffer, SharedString, VecModel};
 
@@ -52,15 +53,69 @@ enum Msg {
     SyncProgress(ExecProgress),
     SyncDone(Result<Report, String>),
     /// A copy, move or delete of selected items finished; the text is the
-    /// status line to show.
-    OpDone(String),
+    /// status line to show. `refresh` is the already-updated comparison, when
+    /// the worker could compute it.
+    OpDone {
+        text: String,
+        refresh: Option<OpRefresh>,
+    },
+    /// Progress of a running copy or move: the status-bar text and how far along.
+    OpProgress {
+        text: String,
+        fraction: f32,
+    },
+    /// The background content check started another pair of files.
+    DeepProgress {
+        gen: u64,
+        started: usize,
+        current: String,
+    },
+    /// The content check finished one pair of files.
+    DeepResult {
+        gen: u64,
+        index: usize,
+        outcome: Result<bool, String>,
+    },
+    DeepDone {
+        gen: u64,
+        cancelled: bool,
+    },
+}
+
+/// An incremental update of the comparison computed by a worker: the result it
+/// started from and the updated one. It is applied only if the window still
+/// shows that same starting result.
+struct OpRefresh {
+    base: Arc<DiffResult>,
+    refreshed: Refreshed,
+}
+
+/// What the running background operation is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpKind {
+    Copy,
+    Move,
+    Delete,
 }
 
 /// An action waiting for the user to confirm it.
 enum Pending {
-    Copy { side: usize, rels: Vec<PathBuf> },
-    Move { side: usize, rels: Vec<PathBuf> },
-    Delete { side: usize, rels: Vec<PathBuf> },
+    Copy {
+        side: usize,
+        rels: Vec<PathBuf>,
+    },
+    Move {
+        side: usize,
+        rels: Vec<PathBuf>,
+    },
+    Delete {
+        side: usize,
+        rels: Vec<PathBuf>,
+    },
+    /// Compare, after the "content comparisons take longer" notice.
+    Compare,
+    /// Stop the running copy or move, after the warning about a partial result.
+    StopTransfer,
 }
 
 struct Controller {
@@ -78,6 +133,35 @@ struct Controller {
     rename_target: Option<(usize, PathBuf)>,
     /// A copy, move or delete is running on a worker thread.
     op_running: bool,
+    /// Stops the running copy or move.
+    op_cancel: Option<CancelToken>,
+    /// What is running, and the side a copy or move goes to.
+    op_kind: OpKind,
+    op_dest: String,
+    /// Content check (hash or byte by byte) running in the background after
+    /// the quick size and date comparison.
+    deep_cancel: Option<CancelToken>,
+    /// Bumped whenever a content check starts or is replaced, so messages from
+    /// an older check are ignored.
+    deep_gen: u64,
+    /// The content mode requested for the comparison now being scanned.
+    deep_mode: Option<CompareMode>,
+    deep_tolerance: Duration,
+    /// Entries whose contents have not been checked yet.
+    deep_pending: HashSet<usize>,
+    /// The mode the latest comparison was made with. A refresh after a copy,
+    /// move, rename or delete uses it, whatever the toolbar shows now.
+    result_mode: CompareMode,
+    /// Hash cache lookups (hits, misses) when the running content check began.
+    deep_cache_base: (u64, u64),
+    /// The running content check is a hash check that uses the cache.
+    deep_uses_cache: bool,
+    /// Remembered file hashes (None when switched off or unavailable).
+    hash_cache: Option<Arc<SqliteHashCache>>,
+    deep_total: usize,
+    deep_done: usize,
+    /// A finished check changed what the current Show filter lists.
+    deep_needs_rebuild: bool,
     /// Keep the open/closed folders when the next result arrives even though
     /// its roots differ (set after "Set as Base", which re-maps them).
     keep_open_once: bool,
@@ -162,6 +246,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
             })
             .collect::<Vec<_>>(),
     )));
+    window.set_context_modifier(ctrl.borrow().settings.context_modifier_index());
+    window.set_context_modifier_names(ModelRc::new(VecModel::from(context_modifier_names())));
     let licensed = ctrl.borrow().settings.is_licensed();
     window.set_about_licensed(licensed);
     let dark = ctrl.borrow().settings.theme_is_dark();
@@ -247,13 +333,56 @@ pub fn run() -> Result<(), slint::PlatformError> {
 fn drain_messages(ctrl: &Ctrl, w: &MainWindow, rx: &Receiver<Msg>) {
     let mut last_progress = None;
     let mut last_sync_progress = None;
+    let mut last_deep: Option<(usize, String)> = None;
+    let mut last_op: Option<(String, f32)> = None;
+    let mut deep_results: Vec<(usize, Result<bool, String>)> = Vec::new();
     while let Ok(msg) = rx.try_recv() {
+        let gen_now = ctrl.borrow().deep_gen;
         match msg {
             Msg::Progress(p) => last_progress = Some(p),
             Msg::SyncProgress(p) => last_sync_progress = Some(p),
             Msg::CompareDone(r) => on_compare_done(ctrl, w, r),
             Msg::SyncDone(r) => on_sync_done(ctrl, w, r),
-            Msg::OpDone(m) => on_op_done(ctrl, w, m),
+            Msg::OpDone { text, refresh } => {
+                last_op = None;
+                on_op_done(ctrl, w, text, refresh);
+            }
+            Msg::OpProgress { text, fraction } => last_op = Some((text, fraction)),
+            Msg::DeepProgress {
+                gen,
+                started,
+                current,
+            } if gen == gen_now => last_deep = Some((started, current)),
+            Msg::DeepResult {
+                gen,
+                index,
+                outcome,
+            } if gen == gen_now => deep_results.push((index, outcome)),
+            Msg::DeepDone { gen, cancelled } if gen == gen_now => {
+                // Results come first, then the end of the check.
+                apply_deep_results(ctrl, w, std::mem::take(&mut deep_results));
+                finish_deep(ctrl, w, cancelled);
+                last_deep = None;
+            }
+            // Messages from a check that was replaced.
+            Msg::DeepProgress { .. } | Msg::DeepResult { .. } | Msg::DeepDone { .. } => {}
+        }
+    }
+    apply_deep_results(ctrl, w, deep_results);
+    if let Some((text, fraction)) = last_op {
+        if w.get_op_running() {
+            w.set_op_text(SharedString::from(text));
+            w.set_op_fraction(fraction);
+        }
+    }
+    if let Some((started, current)) = last_deep {
+        if w.get_deep_running() {
+            let total = ctrl.borrow().deep_total;
+            w.set_deep_text(SharedString::from(format!(
+                "Comparing {} of {}: {current}",
+                started.min(total),
+                total
+            )));
         }
     }
     if let Some(p) = last_progress {
@@ -281,7 +410,20 @@ fn progress_text(p: Progress) -> String {
     }
 }
 
+/// Open the hash cache unless the user switched it off. A cache that cannot be
+/// opened just means hashes are computed each time.
+fn open_hash_cache(settings: &Settings) -> Option<Arc<SqliteHashCache>> {
+    if !settings.use_hash_cache {
+        return None;
+    }
+    let path = crate::license_mgr::hash_cache_path()?;
+    SqliteHashCache::open(&path, DEFAULT_MAX_ENTRIES)
+        .ok()
+        .map(Arc::new)
+}
+
 fn new_controller(settings: Settings, tx: Sender<Msg>) -> Ctrl {
+    let hash_cache = open_hash_cache(&settings);
     Rc::new(RefCell::new(Controller {
         settings,
         selection: Selection::default(),
@@ -290,7 +432,22 @@ fn new_controller(settings: Settings, tx: Sender<Msg>) -> Ctrl {
         pending: None,
         rename_target: None,
         op_running: false,
+        op_cancel: None,
+        op_kind: OpKind::Copy,
+        op_dest: String::new(),
         keep_open_once: false,
+        deep_cancel: None,
+        deep_gen: 0,
+        deep_mode: None,
+        deep_tolerance: Duration::from_secs(2),
+        deep_pending: HashSet::new(),
+        result_mode: CompareMode::Metadata,
+        deep_cache_base: (0, 0),
+        deep_uses_cache: false,
+        hash_cache,
+        deep_total: 0,
+        deep_done: 0,
+        deep_needs_rebuild: false,
         theme_before_settings: true,
         refresh_queued: false,
         queued_from_user: false,
@@ -332,11 +489,7 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
         let (ctrl, h) = (ctrl.clone(), window.as_weak());
         window.on_compare(move || {
             if let Some(w) = h.upgrade() {
-                let due = count_use(&ctrl);
-                start_compare_run(&ctrl, &w, true);
-                if due {
-                    show_nag(&ctrl, &w);
-                }
+                compare_pressed(&ctrl, &w);
             }
         });
     }
@@ -369,7 +522,12 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
     {
         let ctrl = ctrl.clone();
         window.on_cancel_compare(move || {
-            if let Some(t) = &ctrl.borrow().cancel {
+            let c = ctrl.borrow();
+            if let Some(t) = &c.cancel {
+                t.cancel();
+            }
+            // The content check ends on its own and reports back.
+            if let Some(t) = &c.deep_cancel {
                 t.cancel();
             }
         });
@@ -469,6 +627,14 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
         });
     }
 
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_op_stop(move || {
+            if let Some(w) = h.upgrade() {
+                ask_stop_transfer(&ctrl, &w);
+            }
+        });
+    }
     // ---- Selection and the right-click menu ----
     {
         let (ctrl, h) = (ctrl.clone(), window.as_weak());
@@ -669,9 +835,31 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
             }
         });
     }
-    window.on_quit(|| {
-        let _ = slint::quit_event_loop();
-    });
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_quit(move || {
+            if let Some(w) = h.upgrade() {
+                request_quit(&ctrl, &w);
+            }
+        });
+    }
+    {
+        // The window's close button and Cmd-W are held back too.
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.window().on_close_requested(move || {
+            if let Some(w) = h.upgrade() {
+                if let Some(what) = work_in_progress(&ctrl, &w) {
+                    let mut text = what.to_string();
+                    if let Some(first) = text.get_mut(0..1) {
+                        first.make_ascii_uppercase();
+                    }
+                    ask_wait(&ctrl, &w, &text);
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
     {
         let (ctrl, h) = (ctrl.clone(), window.as_weak());
         window.on_open_license(move || {
@@ -750,6 +938,14 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
                 apply_font_index(&w, font_prev);
                 sync_font_to_diff_windows(&ctrl, &w);
                 w.set_show_settings(false);
+            }
+        });
+    }
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_clear_hash_cache(move || {
+            if let Some(w) = h.upgrade() {
+                clear_hash_cache(&ctrl, &w);
             }
         });
     }
@@ -1125,6 +1321,37 @@ fn open_new_window() -> std::io::Result<()> {
         .map(|_| ())
 }
 
+/// The user pressed Compare. Hash and byte-by-byte comparisons first show a
+/// notice that they can take longer.
+fn compare_pressed(ctrl: &Ctrl, w: &MainWindow) {
+    let content_mode = w.get_mode_index() != 0;
+    if content_mode && !ctrl.borrow().settings.skip_slow_warning && !w.get_busy() {
+        ask_confirm(
+            ctrl,
+            w,
+            "Content comparison can take longer",
+            "Hash and byte-by-byte comparisons read every file that has the same \
+             size on both sides, so they can take much longer than comparing \
+             size and date.\n\nThe quick size and date result appears first. \
+             The file contents are then checked in the background and the list \
+             updates as each file is finished.",
+            "Compare",
+            Pending::Compare,
+        );
+        w.set_confirm_skip_option(true);
+        return;
+    }
+    run_compare_press(ctrl, w);
+}
+
+fn run_compare_press(ctrl: &Ctrl, w: &MainWindow) {
+    let due = count_use(ctrl);
+    start_compare_run(ctrl, w, true);
+    if due {
+        show_nag(ctrl, w);
+    }
+}
+
 /// Count a press of Compare or Synchronize; true when the splash is due.
 fn count_use(ctrl: &Ctrl) -> bool {
     let mut c = ctrl.borrow_mut();
@@ -1178,6 +1405,21 @@ fn start_compare_run(ctrl: &Ctrl, w: &MainWindow, from_user: bool) {
         return;
     }
     let opts = compare_options(ctrl, w);
+    // Hash and byte-by-byte comparisons start with the quick size and date
+    // pass, so the list appears at once; the contents are checked afterwards in
+    // the background.
+    cancel_deep(ctrl, w);
+    let content_mode = (opts.mode != CompareMode::Metadata).then_some(opts.mode);
+    {
+        let mut c = ctrl.borrow_mut();
+        c.deep_mode = content_mode;
+        c.result_mode = opts.mode;
+        c.deep_tolerance = opts.mtime_tolerance;
+    }
+    let opts = CompareOptions {
+        mode: CompareMode::Metadata,
+        ..opts
+    };
 
     let cancel = CancelToken::new();
     let tx = {
@@ -1216,25 +1458,7 @@ fn on_compare_done(ctrl: &Ctrl, w: &MainWindow, r: Result<DiffResult, String>) {
     }
     match r {
         Ok(res) => {
-            let c = res.counts();
-            let mut summary = if res.is_identical() {
-                "The folders are identical.".to_string()
-            } else {
-                format!(
-                    "{} different, {} left only, {} right only, {} identical",
-                    c.different + c.mismatch,
-                    c.left_only,
-                    c.right_only,
-                    c.identical
-                )
-            };
-            if c.error > 0 {
-                summary.push_str(&format!(", {} could not be read", c.error));
-            }
-            if !res.errors.is_empty() {
-                summary.push_str(&format!(" ({} entries unreadable)", res.errors.len()));
-            }
-            w.set_summary(SharedString::from(summary));
+            w.set_summary(SharedString::from(summary_text(&res)));
             let mut cm = ctrl.borrow_mut();
             // A refresh of the same folders (after a copy, a rename, a filter
             // change, a swap…) keeps the folders the user has open. Showing
@@ -1253,9 +1477,11 @@ fn on_compare_done(ctrl: &Ctrl, w: &MainWindow, r: Result<DiffResult, String>) {
             cm.pick = None;
             drop(cm);
             w.set_selected_row(-1);
+            start_deep(ctrl, w);
             rebuild_rows(ctrl, w);
         }
         Err(e) => {
+            ctrl.borrow_mut().deep_mode = None;
             if e == "operation cancelled" {
                 w.set_status(SharedString::from("Compare cancelled."));
             } else {
@@ -1263,6 +1489,245 @@ fn on_compare_done(ctrl: &Ctrl, w: &MainWindow, r: Result<DiffResult, String>) {
             }
         }
     }
+}
+
+/// The count line while contents are still being checked: the quick size and
+/// date result is not final, so it must not claim the folders are identical.
+fn provisional_summary(res: &DiffResult) -> String {
+    if res.is_identical() {
+        "No differences so far (checking contents…)".to_string()
+    } else {
+        format!("{} (checking contents…)", summary_text(res))
+    }
+}
+
+/// The count line shown beside the status bar.
+fn summary_text(res: &DiffResult) -> String {
+    let c = res.counts();
+    let mut summary = if res.is_identical() {
+        "The folders are identical.".to_string()
+    } else {
+        format!(
+            "{} different, {} left only, {} right only, {} identical",
+            c.different + c.mismatch,
+            c.left_only,
+            c.right_only,
+            c.identical
+        )
+    };
+    if c.error > 0 {
+        summary.push_str(&format!(", {} could not be read", c.error));
+    }
+    if !res.errors.is_empty() {
+        summary.push_str(&format!(" ({} entries unreadable)", res.errors.len()));
+    }
+    summary
+}
+
+fn newer_code(e: &comparecaracal_core::DiffEntry) -> i32 {
+    match e.newer {
+        Some(Newer::Left) => 1,
+        Some(Newer::Right) => 2,
+        None => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background content check (hash / byte by byte)
+// ---------------------------------------------------------------------------
+
+/// Stop a content check and forget its progress. Late messages from it are
+/// ignored.
+fn cancel_deep(ctrl: &Ctrl, w: &MainWindow) {
+    let mut c = ctrl.borrow_mut();
+    if let Some(t) = c.deep_cancel.take() {
+        t.cancel();
+    }
+    c.deep_gen += 1;
+    c.deep_pending.clear();
+    c.deep_needs_rebuild = false;
+    drop(c);
+    w.set_deep_running(false);
+}
+
+/// After the quick size and date comparison of a hash or byte-by-byte
+/// request, check the contents of the same-size files on a worker thread.
+fn start_deep(ctrl: &Ctrl, w: &MainWindow) {
+    let (mode, result) = {
+        let mut c = ctrl.borrow_mut();
+        let Some(mode) = c.deep_mode.take() else {
+            return;
+        };
+        let Some(result) = c.result.clone() else {
+            return;
+        };
+        (mode, result)
+    };
+    let jobs = result.content_jobs();
+    // Only the job list goes to the thread, so the result stays uniquely owned
+    // here and can be updated in place as answers arrive.
+    drop(result);
+    start_deep_jobs(ctrl, w, mode, jobs);
+}
+
+/// Run content checks for `jobs` on a worker thread, showing progress and
+/// folding the answers into the result as they arrive.
+fn start_deep_jobs(ctrl: &Ctrl, w: &MainWindow, mode: CompareMode, jobs: Vec<ContentJob>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let token = CancelToken::new();
+    let (gen, tx, cache) = {
+        let mut c = ctrl.borrow_mut();
+        c.deep_gen += 1;
+        c.deep_cancel = Some(token.clone());
+        c.deep_pending = jobs.iter().map(|j| j.index).collect();
+        c.deep_total = jobs.len();
+        c.deep_done = 0;
+        c.deep_needs_rebuild = false;
+        // Only Hash mode reads the cache; byte-by-byte never does.
+        let cache = (mode == CompareMode::Hash)
+            .then(|| c.hash_cache.clone())
+            .flatten();
+        c.deep_uses_cache = cache.is_some();
+        if let Some(cache) = &cache {
+            c.deep_cache_base = (cache.hits(), cache.misses());
+        }
+        (c.deep_gen, c.tx.clone(), cache)
+    };
+    w.set_deep_fraction(0.0);
+    if let Some(r) = &ctrl.borrow().result {
+        w.set_summary(SharedString::from(provisional_summary(r)));
+    }
+    w.set_deep_text(SharedString::from(format!(
+        "Checking the contents of {} files…",
+        jobs.len()
+    )));
+    w.set_deep_running(true);
+    std::thread::spawn(move || {
+        let res = run_content_jobs(
+            &jobs,
+            mode,
+            cache.as_deref().map(|c| c as &dyn HashCache),
+            &token,
+            &|job, started| {
+                // Plenty for the status line without flooding the channel.
+                if started <= 20 || started % 5 == 0 {
+                    let _ = tx.send(Msg::DeepProgress {
+                        gen,
+                        started,
+                        current: job.rel.display().to_string(),
+                    });
+                }
+            },
+            &|job, outcome| {
+                let _ = tx.send(Msg::DeepResult {
+                    gen,
+                    index: job.index,
+                    outcome,
+                });
+            },
+        );
+        let _ = tx.send(Msg::DeepDone {
+            gen,
+            cancelled: res.is_err(),
+        });
+    });
+}
+
+/// Fold finished content checks into the result and the visible rows.
+fn apply_deep_results(ctrl: &Ctrl, w: &MainWindow, results: Vec<(usize, Result<bool, String>)>) {
+    if results.is_empty() {
+        return;
+    }
+    let filter = w.get_filter_index();
+    let mut c = ctrl.borrow_mut();
+    let Some(mut arc) = c.result.take() else {
+        return;
+    };
+    let tolerance = c.deep_tolerance;
+    let res = Arc::make_mut(&mut arc);
+    let mut touched = Vec::with_capacity(results.len());
+    for (index, outcome) in results {
+        let Some(old) = res.entries.get(index).map(|e| e.status) else {
+            continue;
+        };
+        res.apply_content_result(index, outcome, tolerance);
+        if passes_filter(old, filter) != passes_filter(res.entries[index].status, filter) {
+            c.deep_needs_rebuild = true;
+        }
+        c.deep_pending.remove(&index);
+        c.deep_done += 1;
+        touched.push(index);
+    }
+    // Update the rows that are on screen, without rebuilding the list.
+    let row_of: HashMap<usize, usize> = c
+        .visible
+        .iter()
+        .enumerate()
+        .map(|(row, &entry)| (entry, row))
+        .collect();
+    for index in touched {
+        let Some(&row) = row_of.get(&index) else {
+            continue;
+        };
+        let Some(mut r) = c.rows_model.row_data(row) else {
+            continue;
+        };
+        let e = &res.entries[index];
+        let (kind, label) = status_kind(e);
+        r.kind = kind;
+        r.status = SharedString::from(label);
+        r.newer = newer_code(e);
+        c.rows_model.set_row_data(row, r);
+    }
+    let fraction = c.deep_done as f32 / c.deep_total.max(1) as f32;
+    let summary = provisional_summary(res);
+    c.result = Some(arc);
+    drop(c);
+    w.set_deep_fraction(fraction);
+    w.set_summary(SharedString::from(summary));
+}
+
+/// The content check ended, finished or stopped.
+fn finish_deep(ctrl: &Ctrl, w: &MainWindow, cancelled: bool) {
+    let (rebuild, summary) = {
+        let mut c = ctrl.borrow_mut();
+        c.deep_cancel = None;
+        c.deep_pending.clear();
+        let rebuild = std::mem::take(&mut c.deep_needs_rebuild) || cancelled;
+        (rebuild, c.result.as_ref().map(|r| summary_text(r)))
+    };
+    w.set_deep_running(false);
+    if let Some(summary) = summary {
+        w.set_summary(SharedString::from(summary));
+    }
+    if rebuild {
+        rebuild_rows(ctrl, w);
+    }
+    let reused = {
+        let c = ctrl.borrow();
+        match (&c.hash_cache, c.deep_uses_cache) {
+            (Some(cache), true) => Some((
+                cache.hits() - c.deep_cache_base.0,
+                cache.misses() - c.deep_cache_base.1,
+            )),
+            _ => None,
+        }
+    };
+    let mut text = if cancelled {
+        "Content check stopped. Files not yet checked show their size and date result.".to_string()
+    } else {
+        "Content check finished.".to_string()
+    };
+    if let Some((hits, misses)) = reused.filter(|&(h, m)| h + m > 0) {
+        text.push_str(&format!(
+            " {} reused from the hash cache, {} computed.",
+            plural(hits as usize, "file", "files"),
+            misses
+        ));
+    }
+    w.set_status(SharedString::from(text));
 }
 
 fn status_kind(e: &comparecaracal_core::DiffEntry) -> (i32, &'static str) {
@@ -1290,9 +1755,14 @@ fn passes_filter(status: Status, filter: i32) -> bool {
 /// collapsed folders.
 fn rebuild_rows(ctrl: &Ctrl, w: &MainWindow) {
     let side_by_side = w.get_view_mode() == 1;
-    let (result, collapsed, expanded) = {
+    let (result, collapsed, expanded, pending) = {
         let c = ctrl.borrow();
-        (c.result.clone(), c.collapsed.clone(), c.expanded.clone())
+        (
+            c.result.clone(),
+            c.collapsed.clone(),
+            c.expanded.clone(),
+            c.deep_pending.clone(),
+        )
     };
     // Unified starts fully open; Side-by-Side starts fully closed.
     let is_closed = |p: &Path| {
@@ -1302,6 +1772,7 @@ fn rebuild_rows(ctrl: &Ctrl, w: &MainWindow) {
             collapsed.contains(p)
         }
     };
+    w.set_has_result(result.is_some());
     let Some(result) = result else {
         w.set_rows(ModelRc::new(VecModel::<FolderRow>::default()));
         return;
@@ -1342,7 +1813,11 @@ fn rebuild_rows(ctrl: &Ctrl, w: &MainWindow) {
             continue;
         }
         visible.push(i);
-        let (kind, label) = status_kind(e);
+        let (kind, label) = if pending.contains(&i) {
+            (0, "Checking…")
+        } else {
+            status_kind(e)
+        };
         let side = |m: &Option<Meta>| -> (String, String) {
             match m {
                 Some(m) if m.kind == EntryKind::File => (
@@ -1367,11 +1842,7 @@ fn rebuild_rows(ctrl: &Ctrl, w: &MainWindow) {
             expanded: !is_closed(e.rel.as_path()),
             status: SharedString::from(label),
             kind,
-            newer: match e.newer {
-                Some(Newer::Left) => 1,
-                Some(Newer::Right) => 2,
-                None => 0,
-            },
+            newer: newer_code(e),
             left_size: SharedString::from(ls),
             left_time: SharedString::from(lt),
             right_size: SharedString::from(rs),
@@ -2371,6 +2842,10 @@ fn compare_items(ctrl: &Ctrl, w: &MainWindow, left_rel: &Path, right_rel: &Path)
 
 fn ask_confirm(ctrl: &Ctrl, w: &MainWindow, title: &str, message: &str, ok: &str, p: Pending) {
     ctrl.borrow_mut().pending = Some(p);
+    w.set_confirm_info(false);
+    w.set_confirm_skip_option(false);
+    w.set_confirm_skip(false);
+    w.set_confirm_cancel(SharedString::from("Cancel"));
     w.set_confirm_title(SharedString::from(title));
     w.set_confirm_message(SharedString::from(message));
     w.set_confirm_ok(SharedString::from(ok));
@@ -2383,14 +2858,20 @@ fn start_transfer(ctrl: &Ctrl, w: &MainWindow, side: usize, rels: Vec<PathBuf>, 
     let Some((result, _)) = snapshot(ctrl) else {
         return;
     };
-    let plan = match fileops::plan_copy(root_of(&result, side), core_side(side), &rels) {
+    let plan = match fileops::plan_copy(
+        root_of(&result, side),
+        root_of(&result, 1 - side),
+        core_side(side),
+        &rels,
+        true,
+    ) {
         Ok(p) => p,
         Err(e) => {
             w.set_status(SharedString::from(format!("Cannot copy: {e}")));
             return;
         }
     };
-    let replaced = fileops::existing_targets(&plan, root_of(&result, 1 - side));
+    let replaced = fileops::existing_targets(&plan.actions, root_of(&result, 1 - side));
     let verb = if is_move { "Move" } else { "Copy" };
     if replaced == 0 {
         run_transfer(ctrl, w, side, rels, is_move);
@@ -2415,16 +2896,242 @@ fn start_transfer(ctrl: &Ctrl, w: &MainWindow, side: usize, rels: Vec<PathBuf>, 
     );
 }
 
-fn op_summary(verb: &str, count: usize, dest: &str, report: &Report) -> String {
-    match report.failed.first() {
-        None => format!("{verb} {count} item(s) to the {dest}."),
-        Some((p, e)) => format!(
-            "{} action(s) failed while {}. First: {}: {e}",
-            report.failed.len(),
-            verb.to_lowercase(),
-            p.display()
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// "3 files and 2 folders", "1 file", "2 folders", or "nothing".
+fn count_phrase(files: usize, folders: usize) -> String {
+    match (files, folders) {
+        (0, 0) => "nothing".to_string(),
+        (f, 0) => plural(f, "file", "files"),
+        (0, d) => plural(d, "folder", "folders"),
+        (f, d) => format!(
+            "{} and {}",
+            plural(f, "file", "files"),
+            plural(d, "folder", "folders")
         ),
     }
+}
+
+/// The status line after a copy or move: what was done, what was skipped
+/// because the other side already had it, and what failed or was stopped.
+fn transfer_message(kind: OpKind, rep: &Report, dest: &str) -> String {
+    let (done, doing) = if kind == OpKind::Move {
+        ("Moved", "Moving")
+    } else {
+        ("Copied", "Copying")
+    };
+    let what = count_phrase(rep.files, rep.folders);
+    let size = if rep.bytes_copied > 0 {
+        format!(" ({})", format_bytes(rep.bytes_copied))
+    } else {
+        String::new()
+    };
+    let skipped = if rep.skipped > 0 {
+        format!(
+            " {} already up to date, not copied.",
+            plural(rep.skipped, "file was", "files were")
+        )
+    } else {
+        String::new()
+    };
+    if rep.cancelled {
+        let kept = if kind == OpKind::Move {
+            "The originals were kept."
+        } else {
+            "Nothing was removed."
+        };
+        return if rep.files + rep.folders == 0 {
+            format!("{doing} stopped before anything was done. {kept}")
+        } else {
+            format!(
+                "{doing} stopped after {what}{size}. Items already copied remain in the {dest} folder. {kept}"
+            )
+        };
+    }
+    if let Some((p, e)) = rep.failed.first() {
+        return format!(
+            "{done} {what}{size}; {} failed. First: {}: {e}",
+            rep.failed.len(),
+            p.display()
+        );
+    }
+    if rep.files + rep.folders == 0 {
+        return if rep.skipped > 0 {
+            format!(
+                "Nothing to {}:{skipped} ({dest} folder)",
+                if kind == OpKind::Move { "move" } else { "copy" }
+            )
+        } else {
+            "Nothing to do.".to_string()
+        };
+    }
+    format!("{done} {what}{size} to the {dest} side.{skipped}")
+}
+
+/// The status line after a delete.
+fn delete_message(rep: &fileops::RemoveReport, trash: bool) -> String {
+    let what = count_phrase(rep.files, rep.folders);
+    let (done, rest) = if trash {
+        ("Moved", " to the Trash")
+    } else {
+        ("Deleted", "")
+    };
+    if rep.cancelled {
+        return if rep.files + rep.folders == 0 {
+            "Deleting stopped before anything was deleted.".to_string()
+        } else {
+            format!("Deleting stopped after {what}{rest}. The rest was left in place.")
+        };
+    }
+    if let Some((p, e)) = rep.failed.first() {
+        return format!(
+            "{done} {what}{rest}; {} could not be deleted. First: {}: {e}",
+            rep.failed.len(),
+            p.display()
+        );
+    }
+    if rep.files + rep.folders == 0 {
+        return "Nothing to delete.".to_string();
+    }
+    format!("{done} {what}{rest}.")
+}
+
+/// The red X was pressed: warn about the partial result, then stop.
+fn ask_stop_transfer(ctrl: &Ctrl, w: &MainWindow) {
+    let (running, kind, dest, trash) = {
+        let c = ctrl.borrow();
+        (
+            c.op_running && c.op_cancel.is_some(),
+            c.op_kind,
+            c.op_dest.clone(),
+            c.settings.use_trash,
+        )
+    };
+    if !running {
+        return;
+    }
+    let (title, message) = match kind {
+        OpKind::Move => (
+            "Stop moving?".to_string(),
+            format!(
+                "Files that have already been copied stay in the {dest} folder, and \
+                 the originals are not removed, so some items will exist on both \
+                 sides. The file being copied right now is not left half-written."
+            ),
+        ),
+        OpKind::Copy => (
+            "Stop copying?".to_string(),
+            format!(
+                "Files that have already been copied stay in the {dest} folder, so \
+                 the copy will be incomplete. The file being copied right now is \
+                 not left half-written."
+            ),
+        ),
+        OpKind::Delete => (
+            "Stop deleting?".to_string(),
+            if trash {
+                "Items already moved to the Trash stay there (you can restore them \
+                 from the Trash). The rest will be left where they are."
+                    .to_string()
+            } else {
+                "Items already deleted are gone and cannot be restored. The rest \
+                 will be left where they are."
+                    .to_string()
+            },
+        ),
+    };
+    ask_confirm(ctrl, w, &title, &message, "Stop", Pending::StopTransfer);
+    w.set_confirm_cancel(SharedString::from("Keep going"));
+}
+
+/// Names of the menu-key choices, as this platform's keyboard calls them.
+fn context_modifier_names() -> Vec<SharedString> {
+    let names: [&str; 4] = if cfg!(target_os = "macos") {
+        ["None", "Control", "Option", "Command"]
+    } else {
+        ["None", "Control", "Alt", "Windows"]
+    };
+    names.iter().map(|n| SharedString::from(*n)).collect()
+}
+
+/// Just the file or folder name of a path, for the status bar.
+fn base_name(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.display().to_string())
+}
+
+/// Status-bar text for a copy or move: which item, how many, and the bytes.
+fn transfer_text(verb: &str, p: &ExecProgress) -> String {
+    let n = (p.actions_done + 1).min(p.actions_total.max(1));
+    let mut text = format!(
+        "{verb} {n} of {}: {}",
+        p.actions_total,
+        base_name(&p.current)
+    );
+    if p.bytes_total > 0 {
+        text.push_str(&format!(
+            " ({} of {})",
+            format_bytes(p.bytes_done),
+            format_bytes(p.bytes_total)
+        ));
+    }
+    text
+}
+
+/// How far along a copy or move is, from 0 to 1. Bytes when there are any,
+/// otherwise the count of items (folders and empty files carry no bytes).
+fn transfer_fraction(p: &ExecProgress) -> f32 {
+    if p.bytes_total > 0 {
+        p.bytes_done as f32 / p.bytes_total as f32
+    } else {
+        p.actions_done as f32 / p.actions_total.max(1) as f32
+    }
+    .clamp(0.0, 1.0)
+}
+
+/// A progress callback for a worker thread that sends the status-bar text to
+/// the window, at most every 60 ms so a big file does not flood it.
+fn progress_reporter(tx: Sender<Msg>, verb: &'static str) -> impl Fn(ExecProgress) + Sync {
+    let started = std::time::Instant::now();
+    let last_sent = std::sync::atomic::AtomicU64::new(u64::MAX);
+    move |p: ExecProgress| {
+        let now = started.elapsed().as_millis() as u64;
+        let prev = last_sent.load(std::sync::atomic::Ordering::Relaxed);
+        let finished = p.actions_done >= p.actions_total;
+        if prev == u64::MAX || now.saturating_sub(prev) >= 60 || finished {
+            last_sent.store(now, std::sync::atomic::Ordering::Relaxed);
+            let _ = tx.send(Msg::OpProgress {
+                text: transfer_text(verb, &p),
+                fraction: transfer_fraction(&p),
+            });
+        }
+    }
+}
+
+/// Start the background operation's bookkeeping: the status-bar bar, the
+/// token the red X uses, and what is running.
+fn begin_op(ctrl: &Ctrl, w: &MainWindow, kind: OpKind, dest: String) -> (CancelToken, Sender<Msg>) {
+    let cancel = CancelToken::new();
+    let tx = {
+        let mut c = ctrl.borrow_mut();
+        c.op_running = true;
+        c.op_cancel = Some(cancel.clone());
+        c.op_kind = kind;
+        c.op_dest = dest;
+        c.tx.clone()
+    };
+    let verb = match kind {
+        OpKind::Copy => "Copying",
+        OpKind::Move => "Moving",
+        OpKind::Delete => "Deleting",
+    };
+    w.set_op_text(SharedString::from(format!("{verb}…")));
+    w.set_op_fraction(0.0);
+    w.set_op_running(true);
+    (cancel, tx)
 }
 
 fn run_transfer(ctrl: &Ctrl, w: &MainWindow, side: usize, rels: Vec<PathBuf>, is_move: bool) {
@@ -2435,31 +3142,30 @@ fn run_transfer(ctrl: &Ctrl, w: &MainWindow, side: usize, rels: Vec<PathBuf>, is
         w.set_status(SharedString::from("Another operation is still running."));
         return;
     }
-    let tx = {
-        let mut c = ctrl.borrow_mut();
-        c.op_running = true;
-        c.tx.clone()
-    };
-    w.set_status(SharedString::from(if is_move {
-        "Moving…"
-    } else {
-        "Copying…"
-    }));
-    let (left, right) = (result.left_root.clone(), result.right_root.clone());
+    let kind = if is_move { OpKind::Move } else { OpKind::Copy };
     let dest = side_title(1 - side).to_lowercase();
+    let (cancel, tx) = begin_op(ctrl, w, kind, dest.clone());
+    let verb = if is_move { "Moving" } else { "Copying" };
+    let (left, right) = (result.left_root.clone(), result.right_root.clone());
+    let opts = refresh_options(ctrl, w);
     std::thread::spawn(move || {
-        let cancel = CancelToken::new();
-        let count = rels.len();
+        let report = progress_reporter(tx.clone(), verb);
         let res = if is_move {
-            fileops::move_items(&left, &right, core_side(side), &rels, &cancel, &|_| {})
+            fileops::move_items(&left, &right, core_side(side), &rels, &cancel, &report)
         } else {
-            fileops::copy_items(&left, &right, core_side(side), &rels, &cancel, &|_| {})
+            fileops::copy_items(&left, &right, core_side(side), &rels, &cancel, &report)
         };
-        let msg = match res {
-            Ok(rep) => op_summary(if is_move { "Moved" } else { "Copied" }, count, &dest, &rep),
-            Err(e) => format!("{} failed: {e}", if is_move { "Move" } else { "Copy" }),
+        let (text, refresh) = match res {
+            Ok(rep) => (
+                transfer_message(kind, &rep, &dest),
+                refresh_after(&result, &opts, &rep.touched, &rep.copied),
+            ),
+            Err(e) => (
+                format!("{} failed: {e}", if is_move { "Move" } else { "Copy" }),
+                None,
+            ),
         };
-        let _ = tx.send(Msg::OpDone(msg));
+        let _ = tx.send(Msg::OpDone { text, refresh });
     });
 }
 
@@ -2471,37 +3177,161 @@ fn run_delete(ctrl: &Ctrl, w: &MainWindow, side: usize, rels: Vec<PathBuf>) {
         w.set_status(SharedString::from("Another operation is still running."));
         return;
     }
-    let (tx, mode) = {
-        let mut c = ctrl.borrow_mut();
-        c.op_running = true;
-        (
-            c.tx.clone(),
-            if c.settings.use_trash {
-                DeleteMode::Trash
-            } else {
-                DeleteMode::Permanent
-            },
-        )
+    let trash = ctrl.borrow().settings.use_trash;
+    let mode = if trash {
+        DeleteMode::Trash
+    } else {
+        DeleteMode::Permanent
     };
-    w.set_status(SharedString::from("Deleting…"));
+    let (cancel, tx) = begin_op(ctrl, w, OpKind::Delete, String::new());
     let root = root_of(&result, side).to_path_buf();
+    let opts = refresh_options(ctrl, w);
     std::thread::spawn(move || {
-        let failures = fileops::remove_items(&root, &rels, mode);
-        let msg = match failures.first() {
-            None => format!("Deleted {} item(s).", rels.len()),
-            Some((p, e)) => format!(
-                "{} item(s) could not be deleted. First: {}: {e}",
-                failures.len(),
-                p.display()
-            ),
-        };
-        let _ = tx.send(Msg::OpDone(msg));
+        let report = progress_reporter(tx.clone(), "Deleting");
+        let rep = fileops::remove_items_with(&root, &rels, mode, &cancel, &report);
+        let refresh = refresh_after(&result, &opts, &rep.touched, &[]);
+        let _ = tx.send(Msg::OpDone {
+            text: delete_message(&rep, trash),
+            refresh,
+        });
     });
 }
 
-fn on_op_done(ctrl: &Ctrl, w: &MainWindow, msg: String) {
-    ctrl.borrow_mut().op_running = false;
-    refresh_compare(ctrl, w, false);
+/// A copy, move, delete or synchronization is running, so the app must not
+/// quit: files would be left half done.
+fn work_in_progress(ctrl: &Ctrl, w: &MainWindow) -> Option<&'static str> {
+    if ctrl.borrow().op_running {
+        Some("a copy, move or delete")
+    } else if w.get_sync_running() {
+        Some("a synchronization")
+    } else {
+        None
+    }
+}
+
+/// Tell the user why the app cannot close right now.
+fn ask_wait(ctrl: &Ctrl, w: &MainWindow, what: &str) {
+    ctrl.borrow_mut().pending = None;
+    w.set_confirm_title(SharedString::from("Still working"));
+    w.set_confirm_message(SharedString::from(format!(
+        "{what} is still running. Quitting now would leave files partly done.\n\n\
+         Wait for it to finish, or stop it with the red X in the status bar first."
+    )));
+    w.set_confirm_ok(SharedString::from("OK"));
+    w.set_confirm_skip_option(false);
+    w.set_confirm_skip(false);
+    w.set_confirm_cancel(SharedString::from("Cancel"));
+    w.set_confirm_info(true);
+    w.set_show_confirm(true);
+}
+
+/// Quit, unless work is in progress.
+fn request_quit(ctrl: &Ctrl, w: &MainWindow) {
+    match work_in_progress(ctrl, w) {
+        Some(what) => {
+            let mut text = what.to_string();
+            if let Some(first) = text.get_mut(0..1) {
+                first.make_ascii_uppercase();
+            }
+            ask_wait(ctrl, w, &text);
+        }
+        None => {
+            let _ = slint::quit_event_loop();
+        }
+    }
+}
+
+/// The options an incremental refresh classifies with: the filter now in
+/// effect and the mode and tolerance the shown result was made with.
+fn refresh_options(ctrl: &Ctrl, w: &MainWindow) -> CompareOptions {
+    let mut opts = compare_options(ctrl, w);
+    let c = ctrl.borrow();
+    opts.mode = c.result_mode;
+    opts.mtime_tolerance = c.deep_tolerance;
+    opts
+}
+
+/// Update `base` for the paths an operation touched, looking at nothing else.
+/// `None` when that fails, in which case the caller rescans everything.
+fn refresh_after(
+    base: &Arc<DiffResult>,
+    opts: &CompareOptions,
+    touched: &[PathBuf],
+    copied: &[PathBuf],
+) -> Option<OpRefresh> {
+    let refreshed = base
+        .refresh_entries(touched, copied, opts, &CancelToken::new())
+        .ok()?;
+    Some(OpRefresh {
+        base: base.clone(),
+        refreshed,
+    })
+}
+
+/// Show an incremental refresh. Returns false, changing nothing, when the
+/// window no longer shows the result it was computed from (a new comparison
+/// started, or a content check already changed the entries); the caller then
+/// rescans. A running content check is restarted for the entries still
+/// unchecked plus the ones that changed.
+fn apply_refresh(ctrl: &Ctrl, w: &MainWindow, r: OpRefresh) -> bool {
+    let (mode, mut rels) = {
+        let c = ctrl.borrow();
+        let same = c
+            .result
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &r.base));
+        if !same || c.cancel.is_some() || w.get_busy() {
+            return false;
+        }
+        let unchecked: Vec<PathBuf> = c
+            .deep_pending
+            .iter()
+            .filter_map(|&i| r.base.entries.get(i))
+            .map(|e| e.rel.clone())
+            .collect();
+        (c.result_mode, unchecked)
+    };
+    // Entry positions change, so a running check cannot continue as it is.
+    cancel_deep(ctrl, w);
+    let Refreshed {
+        result, pending, ..
+    } = r.refreshed;
+    drop(r.base);
+    rels.extend(pending);
+    let jobs = if mode == CompareMode::Metadata {
+        Vec::new()
+    } else {
+        result.content_jobs_for(&rels)
+    };
+    w.set_summary(SharedString::from(summary_text(&result)));
+    {
+        let mut c = ctrl.borrow_mut();
+        c.result = Some(Arc::new(result));
+        c.selection.clear();
+        c.pick = None;
+    }
+    w.set_selected_row(-1);
+    start_deep_jobs(ctrl, w, mode, jobs);
+    rebuild_rows(ctrl, w);
+    true
+}
+
+fn on_op_done(ctrl: &Ctrl, w: &MainWindow, msg: String, refresh: Option<OpRefresh>) {
+    {
+        let mut c = ctrl.borrow_mut();
+        c.op_running = false;
+        c.op_cancel = None;
+        // The operation ended while the "stop?" question was still open.
+        if matches!(c.pending, Some(Pending::StopTransfer)) {
+            c.pending = None;
+            w.set_show_confirm(false);
+        }
+    }
+    w.set_op_running(false);
+    // Prefer the incremental update; rescan everything only if it is not usable.
+    if !refresh.is_some_and(|r| apply_refresh(ctrl, w, r)) {
+        refresh_compare(ctrl, w, false);
+    }
     // The refresh clears the status line; show the outcome after it.
     w.set_status(SharedString::from(msg));
 }
@@ -2514,6 +3344,21 @@ fn confirm_yes(ctrl: &Ctrl, w: &MainWindow) {
         Some(Pending::Copy { side, rels }) => run_transfer(ctrl, w, side, rels, false),
         Some(Pending::Move { side, rels }) => run_transfer(ctrl, w, side, rels, true),
         Some(Pending::Delete { side, rels }) => run_delete(ctrl, w, side, rels),
+        Some(Pending::StopTransfer) => {
+            // The worker notices at its next step and reports back.
+            if let Some(t) = &ctrl.borrow().op_cancel {
+                t.cancel();
+            }
+            w.set_op_text(SharedString::from("Stopping…"));
+        }
+        Some(Pending::Compare) => {
+            if w.get_confirm_skip() {
+                let mut c = ctrl.borrow_mut();
+                c.settings.skip_slow_warning = true;
+                let _ = c.settings.save();
+            }
+            run_compare_press(ctrl, w);
+        }
         None => {}
     }
 }
@@ -2534,7 +3379,11 @@ fn rename_ok(ctrl: &Ctrl, w: &MainWindow) {
                 rename_paths(&mut c.collapsed, &rel, &new_rel);
             }
             w.set_show_rename(false);
-            refresh_compare(ctrl, w, false);
+            let opts = refresh_options(ctrl, w);
+            let refresh = refresh_after(&result, &opts, &[rel.clone(), new_rel.clone()], &[]);
+            if !refresh.is_some_and(|r| apply_refresh(ctrl, w, r)) {
+                refresh_compare(ctrl, w, false);
+            }
             w.set_status(SharedString::from(format!(
                 "Renamed to {}",
                 new_rel.display()
@@ -3002,8 +3851,42 @@ fn open_settings_dialog(ctrl: &Ctrl, w: &MainWindow) {
         let c = ctrl.borrow();
         w.set_settings_mode_index(c.settings.mode_index());
         w.set_settings_use_trash(c.settings.use_trash);
+        w.set_settings_slow_warning(!c.settings.skip_slow_warning);
+        w.set_settings_use_hash_cache(c.settings.use_hash_cache);
+        w.set_settings_context_index(c.settings.context_modifier_index());
     }
+    update_cache_info(ctrl, w);
     w.set_show_settings(true);
+}
+
+/// Say how much the hash cache holds, for the Settings dialog.
+fn update_cache_info(ctrl: &Ctrl, w: &MainWindow) {
+    let text = match &ctrl.borrow().hash_cache {
+        Some(cache) => format!(
+            "{} remembered.",
+            plural(cache.len(), "file hash", "file hashes")
+        ),
+        None => "Not in use.".to_string(),
+    };
+    w.set_settings_cache_info(SharedString::from(text));
+}
+
+/// Forget every remembered hash (the Clear hash cache button).
+fn clear_hash_cache(ctrl: &Ctrl, w: &MainWindow) {
+    let cache = ctrl.borrow().hash_cache.clone();
+    match cache {
+        Some(c) => c.clear(),
+        // Switched off right now: still empty the file on disk.
+        None => {
+            if let Some(c) = crate::license_mgr::hash_cache_path()
+                .and_then(|p| SqliteHashCache::open(&p, DEFAULT_MAX_ENTRIES).ok())
+            {
+                c.clear();
+            }
+        }
+    }
+    update_cache_info(ctrl, w);
+    w.set_status(SharedString::from("Hash cache cleared."));
 }
 
 fn settings_save(ctrl: &Ctrl, w: &MainWindow) {
@@ -3015,12 +3898,22 @@ fn settings_save(ctrl: &Ctrl, w: &MainWindow) {
         c.settings.font_size = Settings::font_size_from_index(font_idx);
         c.settings.compare_mode = Settings::mode_from_index(w.get_settings_mode_index());
         c.settings.use_trash = w.get_settings_use_trash();
+        c.settings.skip_slow_warning = !w.get_settings_slow_warning();
+        c.settings.use_hash_cache = w.get_settings_use_hash_cache();
+        c.hash_cache = match (&c.hash_cache, c.settings.use_hash_cache) {
+            (_, false) => None,
+            (Some(open), true) => Some(open.clone()),
+            (None, true) => open_hash_cache(&c.settings),
+        };
+        c.settings.context_modifier =
+            Settings::context_modifier_from_index(w.get_settings_context_index());
         c.settings.highlight_light = c.colors[0].clone();
         c.settings.highlight_dark = c.colors[1].clone();
         c.settings.save()
     };
     apply_font_index(w, font_idx);
     sync_font_to_diff_windows(ctrl, w);
+    w.set_context_modifier(w.get_settings_context_index());
     // New defaults apply to the next comparison.
     w.set_mode_index(w.get_settings_mode_index());
     match result {
@@ -3283,6 +4176,204 @@ mod tests {
         assert_eq!(set, want);
     }
 
+    fn exec_progress(
+        done: usize,
+        total: usize,
+        b_done: u64,
+        b_total: u64,
+        cur: &str,
+    ) -> ExecProgress {
+        ExecProgress {
+            actions_done: done,
+            actions_total: total,
+            bytes_done: b_done,
+            bytes_total: b_total,
+            current: PathBuf::from(cur),
+        }
+    }
+
+    #[test]
+    fn copy_progress_text_names_the_file_and_counts() {
+        let p = exec_progress(4, 12, 1024 * 1024 * 3, 1024 * 1024 * 8, "docs/a.txt");
+        assert_eq!(
+            transfer_text("Copying", &p),
+            "Copying 5 of 12: a.txt (3.0 MB of 8.0 MB)"
+        );
+        // Only folders or empty files: no byte figures.
+        let q = exec_progress(0, 3, 0, 0, "newdir");
+        assert_eq!(transfer_text("Moving", &q), "Moving 1 of 3: newdir");
+        // Never "13 of 12".
+        let done = exec_progress(12, 12, 8, 8, "z");
+        assert!(transfer_text("Copying", &done).starts_with("Copying 12 of 12"));
+    }
+
+    #[test]
+    fn the_status_shows_only_the_file_name() {
+        assert_eq!(base_name(Path::new("docs/deep/readme.txt")), "readme.txt");
+        assert_eq!(base_name(Path::new("a.txt")), "a.txt");
+        assert_eq!(base_name(Path::new("some/folder")), "folder");
+        let p = exec_progress(0, 3, 0, 0, "photos/2026/trip/img_001.jpg");
+        assert_eq!(
+            transfer_text("Deleting", &p),
+            "Deleting 1 of 3: img_001.jpg"
+        );
+    }
+
+    #[test]
+    fn transfer_fraction_uses_bytes_then_item_count() {
+        assert_eq!(transfer_fraction(&exec_progress(1, 4, 25, 100, "a")), 0.25);
+        assert_eq!(transfer_fraction(&exec_progress(1, 4, 0, 0, "a")), 0.25);
+        assert_eq!(transfer_fraction(&exec_progress(0, 0, 0, 0, "a")), 0.0);
+        assert_eq!(transfer_fraction(&exec_progress(4, 4, 120, 100, "a")), 1.0);
+    }
+
+    #[test]
+    fn counts_are_spelled_out() {
+        assert_eq!(count_phrase(0, 0), "nothing");
+        assert_eq!(count_phrase(1, 0), "1 file");
+        assert_eq!(count_phrase(3, 0), "3 files");
+        assert_eq!(count_phrase(0, 1), "1 folder");
+        assert_eq!(count_phrase(0, 2), "2 folders");
+        assert_eq!(count_phrase(1, 1), "1 file and 1 folder");
+        assert_eq!(count_phrase(12, 3), "12 files and 3 folders");
+    }
+
+    fn report(files: usize, folders: usize) -> Report {
+        Report {
+            files,
+            folders,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn transfer_messages_report_counts_size_and_skipped_files() {
+        let mut r = report(3, 2);
+        r.bytes_copied = 5 * 1024 * 1024;
+        assert_eq!(
+            transfer_message(OpKind::Copy, &r, "right"),
+            "Copied 3 files and 2 folders (5.0 MB) to the right side."
+        );
+        assert_eq!(
+            transfer_message(OpKind::Move, &report(1, 0), "left"),
+            "Moved 1 file to the left side."
+        );
+        r.skipped = 4;
+        let m = transfer_message(OpKind::Copy, &r, "right");
+        assert!(
+            m.ends_with("4 files were already up to date, not copied."),
+            "{m}"
+        );
+        let one = Report {
+            skipped: 1,
+            files: 2,
+            ..Default::default()
+        };
+        assert!(
+            transfer_message(OpKind::Copy, &one, "right").contains("1 file was already up to date")
+        );
+        // Everything was already there.
+        let all_same = Report {
+            skipped: 5,
+            ..Default::default()
+        };
+        let m = transfer_message(OpKind::Copy, &all_same, "right");
+        assert!(
+            m.starts_with("Nothing to copy:") && m.contains("5 files were"),
+            "{m}"
+        );
+        assert_eq!(
+            transfer_message(OpKind::Copy, &Report::default(), "right"),
+            "Nothing to do."
+        );
+    }
+
+    #[test]
+    fn stopped_and_failed_transfers_say_what_happened() {
+        let stopped = Report {
+            files: 2,
+            folders: 1,
+            cancelled: true,
+            ..Default::default()
+        };
+        let m = transfer_message(OpKind::Copy, &stopped, "right");
+        assert!(
+            m.starts_with("Copying stopped after 2 files and 1 folder"),
+            "{m}"
+        );
+        assert!(m.contains("remain in the right folder"), "{m}");
+        let m = transfer_message(OpKind::Move, &stopped, "right");
+        assert!(
+            m.starts_with("Moving stopped after") && m.contains("originals were kept"),
+            "{m}"
+        );
+        let m = transfer_message(
+            OpKind::Copy,
+            &Report {
+                cancelled: true,
+                ..Default::default()
+            },
+            "right",
+        );
+        assert_eq!(
+            m,
+            "Copying stopped before anything was done. Nothing was removed."
+        );
+        let failed = Report {
+            files: 3,
+            failed: vec![(PathBuf::from("a/b.txt"), "denied".to_string())],
+            ..Default::default()
+        };
+        let m = transfer_message(OpKind::Copy, &failed, "right");
+        assert!(
+            m.contains("Copied 3 files; 1 failed. First: a/b.txt: denied"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn delete_messages_report_counts() {
+        let ok = fileops::RemoveReport {
+            files: 4,
+            folders: 2,
+            ..Default::default()
+        };
+        assert_eq!(delete_message(&ok, false), "Deleted 4 files and 2 folders.");
+        assert_eq!(
+            delete_message(&ok, true),
+            "Moved 4 files and 2 folders to the Trash."
+        );
+        let stopped = fileops::RemoveReport {
+            files: 3,
+            cancelled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            delete_message(&stopped, false),
+            "Deleting stopped after 3 files. The rest was left in place."
+        );
+        assert_eq!(
+            delete_message(
+                &fileops::RemoveReport {
+                    cancelled: true,
+                    ..Default::default()
+                },
+                false
+            ),
+            "Deleting stopped before anything was deleted."
+        );
+        let failed = fileops::RemoveReport {
+            files: 1,
+            failed: vec![(PathBuf::from("x"), "busy".into())],
+            ..Default::default()
+        };
+        assert!(delete_message(&failed, false).contains("1 could not be deleted. First: x: busy"));
+        assert_eq!(
+            delete_message(&fileops::RemoveReport::default(), false),
+            "Nothing to delete."
+        );
+    }
+
     #[test]
     fn sync_mode_indexes() {
         assert_eq!(sync_mode_for(0), SyncMode::Mirror { from: Side::Left });
@@ -3315,7 +4406,14 @@ mod ui_tests {
     }
 
     fn harness() -> Harness {
-        i_slint_backend_testing::init_no_event_loop();
+        // The testing backend can be set up once per thread; a test may build
+        // several windows.
+        thread_local! {
+            static BACKEND_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if !BACKEND_READY.with(|r| r.replace(true)) {
+            i_slint_backend_testing::init_no_event_loop();
+        }
         let dir = tempfile::tempdir().unwrap();
         // Settings go to a folder inside the test's own temp dir.
         crate::license_mgr::TEST_HOME.with(|t| *t.borrow_mut() = Some(dir.path().join("home")));
@@ -3373,11 +4471,14 @@ mod ui_tests {
         for _ in 0..100 {
             std::thread::sleep(Duration::from_millis(30));
             drain_messages(&h.ctrl, &h.w, &h.rx);
-            if !h.w.get_busy() && !h.ctrl.borrow().op_running && h.rx.try_recv().is_err() {
+            let idle = |h: &Harness| {
+                !h.w.get_busy() && !h.w.get_deep_running() && !h.ctrl.borrow().op_running
+            };
+            if idle(h) && h.rx.try_recv().is_err() {
                 // One more pass in case a refresh was just queued.
                 std::thread::sleep(Duration::from_millis(30));
                 drain_messages(&h.ctrl, &h.w, &h.rx);
-                if !h.w.get_busy() && !h.ctrl.borrow().op_running {
+                if idle(h) {
                     return;
                 }
             }
@@ -3992,5 +5093,1261 @@ mod ui_tests {
             row_is_open(&h, "dir"),
             "a swap should not collapse the tree"
         );
+    }
+
+    #[test]
+    fn long_path_scrolls_to_follow_the_caret() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
+        let h = harness();
+        let long = format!("/very/long/path/{}/end", "folder-name/".repeat(30));
+        h.w.set_left_path(long.clone().into());
+        h.w.show().unwrap();
+        h.w.window()
+            .set_size(slint::LogicalSize::new(1180.0, 720.0));
+        let input = || -> ElementHandle {
+            ElementQuery::from_root(&h.w)
+                .match_descendants()
+                .match_accessible_role(AccessibleRole::TextInput)
+                .find_all()
+                .into_iter()
+                .find(|e| e.accessible_value().is_some_and(|v| v == long.as_str()))
+                .expect("left path box not found")
+        };
+        let at_start = input().absolute_position().x;
+        let end = long.chars().count() as i32;
+        // Caret to the end: the text slides left so the end is visible.
+        input().set_accessible_selection_offsets(end, end);
+        let at_end = input().absolute_position().x;
+        assert!(
+            at_end < at_start - 100.0,
+            "text did not scroll: start {at_start}, end {at_end}"
+        );
+        // Caret back to the start: it scrolls back.
+        input().set_accessible_selection_offsets(0, 0);
+        let back = input().absolute_position().x;
+        assert!(
+            (back - at_start).abs() < 1.0,
+            "text did not scroll back: {back} vs {at_start}"
+        );
+    }
+
+    fn set_mtime(p: &Path, secs: u64) {
+        let t = std::time::UNIX_EPOCH + Duration::from_secs(secs);
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+
+    fn status_of(h: &Harness, name: &str) -> String {
+        h.w.get_rows()
+            .row_data(row(h, name) as usize)
+            .unwrap()
+            .status
+            .to_string()
+    }
+
+    /// Two files the quick size/date pass gets wrong, plus ones it gets right.
+    fn content_fixture(h: &Harness) {
+        // Same size and time, different contents: quick says "same".
+        put(&h.l, "sneaky.txt", "abcd");
+        put(&h.r, "sneaky.txt", "abce");
+        // Same contents, different time: quick says "different".
+        put(&h.l, "moved.txt", "same text");
+        put(&h.r, "moved.txt", "same text");
+        for (root, name, secs) in [
+            (&h.l, "sneaky.txt", 1000),
+            (&h.r, "sneaky.txt", 1000),
+            (&h.l, "moved.txt", 1000),
+            (&h.r, "moved.txt", 90_000),
+        ] {
+            set_mtime(&root.join(name), secs);
+        }
+    }
+
+    #[test]
+    fn content_modes_show_the_quick_result_first_then_check_in_the_background() {
+        let h = harness();
+        content_fixture(&h);
+        h.ctrl.borrow_mut().deep_mode = Some(CompareMode::Hash);
+        recompare(&h); // the quick size/date pass, as start_compare_run does
+                       // Straight away: settled files are final, same-size files are pending.
+        assert_eq!(status_of(&h, "a.txt"), "Left only");
+        assert_eq!(status_of(&h, "sneaky.txt"), "Checking…");
+        assert_eq!(status_of(&h, "moved.txt"), "Checking…");
+        assert!(h.w.get_deep_running());
+        assert!(h.w.get_deep_text().contains("Checking the contents of"));
+        // The background check corrects both.
+        settle(&h);
+        assert!(!h.w.get_deep_running());
+        assert_eq!(status_of(&h, "sneaky.txt"), "Different");
+        assert_eq!(status_of(&h, "moved.txt"), "Same");
+        assert_eq!(status_of(&h, "a.txt"), "Left only");
+    }
+
+    #[test]
+    fn byte_by_byte_gives_the_same_answers() {
+        let h = harness();
+        content_fixture(&h);
+        h.ctrl.borrow_mut().deep_mode = Some(CompareMode::Bytes);
+        recompare(&h);
+        settle(&h);
+        assert_eq!(status_of(&h, "sneaky.txt"), "Different");
+        assert_eq!(status_of(&h, "moved.txt"), "Same");
+    }
+
+    #[test]
+    fn size_and_date_mode_needs_no_background_check() {
+        let h = harness();
+        content_fixture(&h);
+        recompare(&h);
+        assert!(!h.w.get_deep_running());
+        assert_eq!(status_of(&h, "sneaky.txt"), "Same");
+        assert_eq!(status_of(&h, "moved.txt"), "Different");
+    }
+
+    #[test]
+    fn the_status_bar_names_the_file_being_compared() {
+        let h = harness();
+        h.w.set_deep_running(true);
+        {
+            let mut c = h.ctrl.borrow_mut();
+            c.deep_total = 5;
+        }
+        let gen = h.ctrl.borrow().deep_gen;
+        h.ctrl
+            .borrow()
+            .tx
+            .send(Msg::DeepProgress {
+                gen,
+                started: 2,
+                current: "docs/readme.txt".into(),
+            })
+            .unwrap();
+        drain_messages(&h.ctrl, &h.w, &h.rx);
+        assert_eq!(h.w.get_deep_text(), "Comparing 2 of 5: docs/readme.txt");
+        // A message from a replaced check is ignored.
+        h.ctrl
+            .borrow()
+            .tx
+            .send(Msg::DeepProgress {
+                gen: gen + 7,
+                started: 4,
+                current: "stale.txt".into(),
+            })
+            .unwrap();
+        drain_messages(&h.ctrl, &h.w, &h.rx);
+        assert_eq!(h.w.get_deep_text(), "Comparing 2 of 5: docs/readme.txt");
+    }
+
+    #[test]
+    fn the_content_check_can_be_stopped() {
+        let h = harness();
+        content_fixture(&h);
+        h.ctrl.borrow_mut().deep_mode = Some(CompareMode::Hash);
+        recompare(&h);
+        assert!(h.w.get_deep_running());
+        h.w.invoke_cancel_compare();
+        settle(&h);
+        assert!(!h.w.get_deep_running());
+        assert!(h.ctrl.borrow().deep_pending.is_empty());
+        let rows = h.w.get_rows();
+        assert!(
+            (0..rows.row_count()).all(|i| rows.row_data(i).unwrap().status != "Checking…"),
+            "nothing should be left marked as checking"
+        );
+    }
+
+    #[test]
+    fn a_new_comparison_ignores_a_running_content_check() {
+        let h = harness();
+        content_fixture(&h);
+        h.ctrl.borrow_mut().deep_mode = Some(CompareMode::Hash);
+        recompare(&h);
+        let gen_before = h.ctrl.borrow().deep_gen;
+        // A fresh comparison (size and date) replaces it.
+        h.w.set_mode_index(0);
+        start_compare_run(&h.ctrl, &h.w, false);
+        assert!(!h.w.get_deep_running());
+        assert!(h.ctrl.borrow().deep_gen > gen_before);
+        settle(&h);
+        assert_eq!(status_of(&h, "sneaky.txt"), "Same", "quick result stands");
+    }
+
+    #[test]
+    fn sync_waits_for_the_content_check() {
+        use i_slint_backend_testing::ElementHandle;
+        let h = harness();
+        h.w.show().unwrap();
+        content_fixture(&h);
+        let sync_enabled = || {
+            ElementHandle::find_by_accessible_label(&h.w, "Synchronize…")
+                .next()
+                .and_then(|e| e.accessible_enabled())
+        };
+        recompare(&h);
+        assert_eq!(sync_enabled(), Some(true));
+        h.ctrl.borrow_mut().deep_mode = Some(CompareMode::Hash);
+        recompare(&h);
+        assert!(h.w.get_deep_running());
+        assert_eq!(sync_enabled(), Some(false), "results are provisional");
+        settle(&h);
+        assert_eq!(sync_enabled(), Some(true));
+    }
+
+    #[test]
+    fn hash_and_byte_compares_warn_first_and_can_be_silenced() {
+        let h = harness();
+        // Size and date: no notice.
+        h.w.set_mode_index(0);
+        h.w.invoke_compare();
+        assert!(!h.w.get_show_confirm());
+        settle(&h);
+        // Hash: a notice, and Cancel does not compare.
+        h.w.set_mode_index(1);
+        h.w.invoke_compare();
+        assert!(h.w.get_show_confirm());
+        assert!(h.w.get_confirm_skip_option());
+        assert!(h.w.get_confirm_title().contains("longer"));
+        h.w.invoke_confirm_no();
+        assert!(!h.w.get_busy());
+        // Confirming compares, and "don't show again" is remembered.
+        h.w.invoke_compare();
+        h.w.set_confirm_skip(true);
+        h.w.invoke_confirm_yes();
+        assert!(h.w.get_busy() || h.w.get_deep_running() || h.ctrl.borrow().result.is_some());
+        settle(&h);
+        assert!(h.ctrl.borrow().settings.skip_slow_warning);
+        // From now on no notice.
+        h.w.set_mode_index(2);
+        h.w.invoke_compare();
+        assert!(!h.w.get_show_confirm());
+        settle(&h);
+    }
+
+    thread_local! {
+        /// The incremental refresh that came with the last finished operation.
+        static LAST_REFRESH: RefCell<Option<OpRefresh>> = const { RefCell::new(None) };
+    }
+
+    /// Hand the finished operation to the controller as the event loop would.
+    fn finish(h: &Harness, text: String) {
+        let refresh = LAST_REFRESH.with(|r| r.borrow_mut().take());
+        on_op_done(&h.ctrl, &h.w, text, refresh);
+    }
+
+    /// Collect what the worker thread reports until the operation ends.
+    fn collect_until_done(h: &Harness) -> (Vec<(String, f32)>, String) {
+        LAST_REFRESH.with(|r| *r.borrow_mut() = None);
+        let mut progress = Vec::new();
+        loop {
+            match h
+                .rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("operation never finished")
+            {
+                Msg::OpProgress { text, fraction } => progress.push((text, fraction)),
+                Msg::OpDone { text, refresh } => {
+                    LAST_REFRESH.with(|r| *r.borrow_mut() = refresh);
+                    return (progress, text);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn copying_shows_progress_and_the_file_name_in_the_status_bar() {
+        let h = harness();
+        put(&h.l, "big/one.txt", &"1".repeat(40_000));
+        put(&h.l, "big/two.txt", &"2".repeat(40_000));
+        recompare(&h);
+        select(&h, "big", 0);
+        h.w.invoke_ctx_action("copy".into());
+        // Right away: the bar is up.
+        assert!(h.w.get_op_running());
+        assert!(h.w.get_op_text().starts_with("Copying"));
+        let (progress, done) = collect_until_done(&h);
+        assert!(!progress.is_empty(), "no progress was reported");
+        assert!(
+            progress.iter().all(|(t, _)| t.starts_with("Copying ")),
+            "{progress:?}"
+        );
+        let names: String = progress.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(
+            names.contains("one.txt") || names.contains("two.txt"),
+            "{names}"
+        );
+        assert!(
+            !names.contains("big/"),
+            "only the file name belongs in the status: {names}"
+        );
+        // The bar fills, and the last report is complete.
+        assert!(progress.iter().all(|(_, f)| (0.0..=1.0).contains(f)));
+        assert_eq!(progress.last().unwrap().1, 1.0);
+        // Finish like the pump would, and the bar goes away.
+        finish(&h, done);
+        assert!(!h.w.get_op_running());
+        settle(&h);
+        assert_eq!(
+            fs::read_to_string(h.r.join("big/one.txt")).unwrap().len(),
+            40_000
+        );
+    }
+
+    #[test]
+    fn moving_says_moving() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("move".into());
+        assert!(h.w.get_op_text().starts_with("Moving"));
+        let (progress, done) = collect_until_done(&h);
+        assert!(
+            progress.iter().all(|(t, _)| t.starts_with("Moving ")),
+            "{progress:?}"
+        );
+        assert!(progress.iter().any(|(t, _)| t.contains("a.txt")));
+        finish(&h, done);
+        settle(&h);
+        assert!(!h.l.join("a.txt").exists() && h.r.join("a.txt").exists());
+    }
+
+    #[test]
+    fn the_pump_puts_progress_into_the_status_bar() {
+        let h = harness();
+        h.w.set_op_running(true);
+        h.ctrl
+            .borrow()
+            .tx
+            .send(Msg::OpProgress {
+                text: "Copying 2 of 9: x/y.txt".into(),
+                fraction: 0.4,
+            })
+            .unwrap();
+        drain_messages(&h.ctrl, &h.w, &h.rx);
+        assert_eq!(h.w.get_op_text(), "Copying 2 of 9: x/y.txt");
+        assert_eq!(h.w.get_op_fraction(), 0.4);
+        // Late progress after the operation ended is ignored.
+        h.w.set_op_running(false);
+        h.ctrl
+            .borrow()
+            .tx
+            .send(Msg::OpProgress {
+                text: "stale".into(),
+                fraction: 0.9,
+            })
+            .unwrap();
+        drain_messages(&h.ctrl, &h.w, &h.rx);
+        assert_eq!(h.w.get_op_text(), "Copying 2 of 9: x/y.txt");
+    }
+
+    #[test]
+    fn the_red_x_asks_before_stopping_a_copy() {
+        let h = harness();
+        put(&h.l, "big/one.txt", &"1".repeat(40_000));
+        recompare(&h);
+        select(&h, "big", 0);
+        h.w.invoke_ctx_action("copy".into());
+        assert!(h.w.get_op_running());
+        // The warning explains the partial result; "Keep going" changes nothing.
+        h.w.invoke_op_stop();
+        assert!(h.w.get_show_confirm());
+        assert_eq!(h.w.get_confirm_title(), "Stop copying?");
+        assert!(h.w.get_confirm_message().contains("incomplete"));
+        assert_eq!(h.w.get_confirm_cancel(), "Keep going");
+        assert_eq!(h.w.get_confirm_ok(), "Stop");
+        h.w.invoke_confirm_no();
+        assert!(!h.ctrl.borrow().op_cancel.as_ref().unwrap().is_cancelled());
+        // Confirming stops it.
+        h.w.invoke_op_stop();
+        h.w.invoke_confirm_yes();
+        assert!(h.ctrl.borrow().op_cancel.as_ref().unwrap().is_cancelled());
+        let (_, done) = collect_until_done(&h);
+        assert!(
+            done.contains("stopped") || done.starts_with("Copied"),
+            "unexpected outcome: {done}"
+        );
+        finish(&h, done);
+        assert!(!h.w.get_op_running());
+        assert!(h.ctrl.borrow().op_cancel.is_none());
+        settle(&h);
+    }
+
+    #[test]
+    fn stopping_a_move_warns_that_originals_are_kept() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("move".into());
+        h.w.invoke_op_stop();
+        assert_eq!(h.w.get_confirm_title(), "Stop moving?");
+        assert!(h
+            .w
+            .get_confirm_message()
+            .contains("originals are not removed"));
+        h.w.invoke_confirm_no();
+        let (_, done) = collect_until_done(&h);
+        finish(&h, done);
+        settle(&h);
+    }
+
+    #[test]
+    fn the_stop_question_goes_away_if_the_operation_finishes_first() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("copy".into());
+        h.w.invoke_op_stop();
+        assert!(h.w.get_show_confirm());
+        let (_, done) = collect_until_done(&h);
+        finish(&h, done);
+        assert!(!h.w.get_show_confirm(), "nothing is left to stop");
+        assert!(h.ctrl.borrow().pending.is_none());
+        settle(&h);
+    }
+
+    #[test]
+    fn the_red_x_does_nothing_when_nothing_is_running() {
+        let h = harness();
+        h.w.invoke_op_stop();
+        assert!(!h.w.get_show_confirm());
+    }
+
+    #[test]
+    fn the_stop_button_is_in_the_status_bar_only_while_copying() {
+        use i_slint_backend_testing::ElementHandle;
+        let h = harness();
+        h.w.show().unwrap();
+        let stop_buttons =
+            |h: &Harness| ElementHandle::find_by_accessible_label(&h.w, "Stop").count();
+        assert_eq!(stop_buttons(&h), 0);
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("copy".into());
+        assert_eq!(stop_buttons(&h), 1, "the red X appears while copying");
+        let (_, done) = collect_until_done(&h);
+        finish(&h, done);
+        assert_eq!(stop_buttons(&h), 0, "and goes away afterwards");
+        settle(&h);
+    }
+
+    #[test]
+    fn copying_onto_a_same_named_folder_copies_only_what_differs_and_says_so() {
+        let h = harness();
+        // dir/x.txt exists only on the left (from the fixture). Add one file
+        // that is identical on both sides and one that differs.
+        put(&h.l, "dir/same.txt", "same text");
+        put(&h.r, "dir/same.txt", "same text");
+        set_mtime(&h.l.join("dir/same.txt"), 50_000);
+        set_mtime(&h.r.join("dir/same.txt"), 50_000);
+        put(&h.l, "dir/changed.txt", "the new longer version");
+        put(&h.r, "dir/changed.txt", "old");
+        recompare(&h);
+        select(&h, "dir", 0);
+        h.w.invoke_ctx_action("copy".into());
+        // Only the file that differs would be replaced; the identical one is not.
+        assert!(h.w.get_show_confirm());
+        assert!(
+            h.w.get_confirm_message()
+                .starts_with("1 file(s) in the right folder"),
+            "{}",
+            h.w.get_confirm_message()
+        );
+        h.w.invoke_confirm_yes();
+        let (_, done) = collect_until_done(&h);
+        assert!(done.starts_with("Copied 2 files"), "{done}");
+        assert!(
+            done.contains("1 file was already up to date, not copied."),
+            "{done}"
+        );
+        finish(&h, done.clone());
+        assert_eq!(h.w.get_status(), done, "the status bar shows the result");
+        settle(&h);
+        assert_eq!(h.w.get_status(), done, "and it stays after the refresh");
+        assert_eq!(fs::read_to_string(h.r.join("dir/x.txt")).unwrap(), "x");
+        assert_eq!(
+            fs::read_to_string(h.r.join("dir/changed.txt")).unwrap(),
+            "the new longer version"
+        );
+    }
+
+    #[test]
+    fn copy_reports_files_and_folders_created() {
+        let h = harness();
+        select(&h, "sub", 0);
+        h.w.invoke_ctx_action("copy".into());
+        let (_, done) = collect_until_done(&h);
+        assert!(done.starts_with("Copied 1 file and 1 folder"), "{done}");
+        assert!(done.ends_with("to the right side."), "{done}");
+        finish(&h, done);
+        settle(&h);
+    }
+
+    #[test]
+    fn delete_shows_progress_and_reports_counts() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.invoke_row_clicked(row(&h, "sub"), 0, false, true);
+        h.w.invoke_ctx_action("delete".into());
+        assert!(h.w.get_show_confirm());
+        h.w.invoke_confirm_yes();
+        assert!(h.w.get_op_running(), "delete uses the same progress bar");
+        assert!(h.w.get_op_text().starts_with("Deleting"));
+        let (progress, done) = collect_until_done(&h);
+        assert!(!progress.is_empty(), "no progress was reported");
+        assert!(
+            progress.iter().all(|(t, _)| t.starts_with("Deleting ")),
+            "{progress:?}"
+        );
+        assert_eq!(progress.last().unwrap().1, 1.0);
+        // a.txt and sub/s.txt, plus the folder sub.
+        assert_eq!(done, "Deleted 2 files and 1 folder.");
+        finish(&h, done.clone());
+        assert_eq!(h.w.get_status(), done);
+        assert!(!h.w.get_op_running());
+        settle(&h);
+        assert!(!h.l.join("a.txt").exists() && !h.l.join("sub").exists());
+    }
+
+    #[test]
+    fn delete_can_be_stopped_with_the_red_x() {
+        let h = harness();
+        for n in 0..40 {
+            put(&h.l, &format!("bulk/f{n:02}.txt"), "x");
+        }
+        recompare(&h);
+        select(&h, "bulk", 0);
+        h.w.invoke_ctx_action("delete".into());
+        h.w.invoke_confirm_yes();
+        assert!(h.w.get_op_running());
+        h.w.invoke_op_stop();
+        assert_eq!(h.w.get_confirm_title(), "Stop deleting?");
+        assert!(h.w.get_confirm_message().contains("cannot be restored"));
+        assert_eq!(h.w.get_confirm_cancel(), "Keep going");
+        h.w.invoke_confirm_yes();
+        assert!(h.ctrl.borrow().op_cancel.as_ref().unwrap().is_cancelled());
+        let (_, done) = collect_until_done(&h);
+        // Stopped in time, or it had already finished: either way it ends cleanly.
+        assert!(
+            done.starts_with("Deleting stopped") || done.starts_with("Deleted"),
+            "{done}"
+        );
+        finish(&h, done);
+        settle(&h);
+        assert!(!h.w.get_op_running());
+    }
+
+    #[test]
+    fn quitting_is_refused_while_a_copy_is_running() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("copy".into());
+        h.w.invoke_quit();
+        assert!(h.w.get_show_confirm());
+        assert!(h.w.get_confirm_info(), "a notice with just OK");
+        assert_eq!(h.w.get_confirm_title(), "Still working");
+        assert!(h
+            .w
+            .get_confirm_message()
+            .contains("A copy, move or delete is still running"));
+        // OK just closes the notice; nothing else happens.
+        h.w.invoke_confirm_yes();
+        assert!(!h.w.get_show_confirm());
+        assert!(h.ctrl.borrow().pending.is_none());
+        let (_, done) = collect_until_done(&h);
+        finish(&h, done);
+        settle(&h);
+        // Once it is done, quitting is not held back.
+        h.w.invoke_quit();
+        assert!(!h.w.get_show_confirm(), "no notice when nothing is running");
+    }
+
+    #[test]
+    fn the_window_will_not_close_while_work_is_running() {
+        use slint::platform::WindowEvent;
+        let h = harness();
+        h.w.show().unwrap();
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("delete".into());
+        h.w.invoke_confirm_yes();
+        assert!(h.w.get_op_running());
+        h.w.window().dispatch_event(WindowEvent::CloseRequested);
+        assert!(
+            h.w.window().is_visible(),
+            "the close button must be refused"
+        );
+        assert!(h.w.get_show_confirm() && h.w.get_confirm_info());
+        h.w.invoke_confirm_yes();
+        let (_, done) = collect_until_done(&h);
+        finish(&h, done);
+        settle(&h);
+        h.w.window().dispatch_event(WindowEvent::CloseRequested);
+        assert!(
+            !h.w.window().is_visible(),
+            "closing works once the work is done"
+        );
+    }
+
+    #[test]
+    fn a_running_synchronization_also_blocks_quitting() {
+        let h = harness();
+        h.w.set_sync_running(true);
+        h.w.invoke_quit();
+        assert!(h.w.get_show_confirm());
+        assert!(h
+            .w
+            .get_confirm_message()
+            .contains("A synchronization is still running"));
+    }
+
+    #[test]
+    fn a_content_check_does_not_block_quitting() {
+        let h = harness();
+        h.w.set_deep_running(true);
+        h.w.invoke_quit();
+        assert!(
+            !h.w.get_show_confirm(),
+            "reading files is safe to interrupt"
+        );
+    }
+
+    fn element_geometry(h: &Harness, id: &str) -> (f32, f32, f32, f32) {
+        let e = i_slint_backend_testing::ElementHandle::find_by_element_id(&h.w, id)
+            .next()
+            .unwrap_or_else(|| panic!("no element {id}"));
+        let (p, sz) = (e.absolute_position(), e.size());
+        (p.x, p.y, sz.width, sz.height)
+    }
+
+    #[test]
+    fn the_progress_bar_fills_from_the_left_edge() {
+        let h = harness();
+        h.w.show().unwrap();
+        h.w.window()
+            .set_size(slint::LogicalSize::new(1180.0, 720.0));
+        h.w.set_op_running(true);
+        for fraction in [0.25_f32, 0.5, 1.0] {
+            h.w.set_op_fraction(fraction);
+            let (tx, ty, tw, th) = element_geometry(&h, "MainWindow::progress-track");
+            let (fx, fy, fw, fh) = element_geometry(&h, "MainWindow::progress-fill");
+            assert!((fx - tx).abs() < 0.5, "fill starts at {fx}, track at {tx}");
+            assert!((fy - ty).abs() < 0.5 && (fh - th).abs() < 0.5);
+            assert!(
+                (fw - tw * fraction).abs() < 0.5,
+                "fill is {fw} wide, expected {} of {tw}",
+                fraction
+            );
+        }
+        // The content check uses the same bar.
+        h.w.set_op_running(false);
+        h.w.set_deep_running(true);
+        h.w.set_deep_fraction(0.4);
+        let (tx, _, tw, _) = element_geometry(&h, "MainWindow::progress-track");
+        let (fx, _, fw, _) = element_geometry(&h, "MainWindow::progress-fill");
+        assert!((fx - tx).abs() < 0.5 && (fw - tw * 0.4).abs() < 0.5);
+    }
+
+    #[test]
+    fn the_status_bar_order_is_stop_button_then_bar_then_file_name() {
+        use i_slint_backend_testing::ElementHandle;
+        let h = harness();
+        h.w.show().unwrap();
+        h.w.window()
+            .set_size(slint::LogicalSize::new(1180.0, 720.0));
+        h.w.set_op_running(true);
+        h.w.set_op_fraction(0.5);
+        h.w.set_op_text("Copying 1 of 2: notes.txt".into());
+        let stop = ElementHandle::find_by_accessible_label(&h.w, "Stop")
+            .next()
+            .expect("stop button");
+        let stop_x = stop.absolute_position().x;
+        let stop_right = stop_x + stop.size().width;
+        let (track_x, _, track_w, _) = element_geometry(&h, "MainWindow::progress-track");
+        assert!(
+            stop_right <= track_x + 0.5,
+            "the bar comes after the stop button"
+        );
+        // Same row of the window: the bar and the button line up vertically.
+        let (_, bar_y, _, _) = element_geometry(&h, "MainWindow::progress-track");
+        assert!((bar_y - stop.absolute_position().y).abs() < 20.0);
+        assert!(track_w > 100.0);
+    }
+
+    #[test]
+    fn the_bar_uses_the_highlight_color_from_settings() {
+        // The bar's fill is painted with Theme.highlight, which is the color
+        // chosen in Settings.
+        let h = harness();
+        h.ctrl.borrow_mut().colors[1] = HighlightColors {
+            button: "#12AB34".to_string(),
+            ..HighlightColors::dark()
+        };
+        h.w.set_theme_dark(true);
+        apply_highlight_colors(&h.ctrl, &h.w);
+        let brush = h.w.global::<Theme>().get_highlight();
+        assert_eq!(
+            brush.color(),
+            slint::Color::from_rgb_u8(0x12, 0xAB, 0x34),
+            "Theme.highlight must follow the setting"
+        );
+    }
+
+    /// Hold a modifier key while `f` runs.
+    fn with_key_held(h: &Harness, key: slint::platform::Key, f: impl FnOnce()) {
+        use slint::platform::WindowEvent;
+        let win = h.w.window();
+        win.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        f();
+        win.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+    }
+
+    fn shown(h: &Harness) {
+        h.w.show().unwrap();
+        h.w.window()
+            .set_size(slint::LogicalSize::new(1180.0, 720.0));
+    }
+
+    fn sel_left_of(h: &Harness, name: &str) -> i32 {
+        h.w.get_rows()
+            .row_data(row(h, name) as usize)
+            .unwrap()
+            .sel_left
+    }
+
+    #[test]
+    fn control_click_opens_the_item_menu_when_chosen_in_settings() {
+        use slint::platform::{Key, PointerEventButton::Left};
+        let h = harness();
+        shown(&h);
+        h.w.set_context_modifier(1); // Control
+        let at = row_area(&h, "a.txt", 0);
+        with_key_held(&h, Key::Control, || click(&h, at, Left));
+        assert!(
+            h.w.get_ctx_items().row_count() > 0,
+            "Control-click built no menu"
+        );
+        assert_eq!(
+            sel_left_of(&h, "a.txt"),
+            2,
+            "the item under the click is selected"
+        );
+        // The popup is really showing, with its entries.
+        let entry =
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&h.w, "Copy to Right")
+                .count();
+        assert!(entry >= 1, "the menu is not on screen");
+    }
+
+    #[test]
+    fn a_plain_left_click_still_only_selects() {
+        use slint::platform::PointerEventButton::Left;
+        let h = harness();
+        shown(&h);
+        h.w.set_context_modifier(1);
+        click(&h, row_area(&h, "a.txt", 0), Left);
+        assert_eq!(
+            h.w.get_ctx_items().row_count(),
+            0,
+            "no menu without the key"
+        );
+        assert_eq!(sel_left_of(&h, "a.txt"), 2);
+    }
+
+    #[test]
+    fn with_control_as_the_menu_key_command_adds_to_the_selection() {
+        use slint::platform::{Key, PointerEventButton::Left};
+        let h = harness();
+        shown(&h);
+        h.w.set_context_modifier(1); // Control opens the menu
+        click(&h, row_area(&h, "a.txt", 0), Left);
+        with_key_held(&h, Key::Meta, || click(&h, row_area(&h, "sub", 0), Left));
+        assert_eq!(
+            h.w.get_ctx_items().row_count(),
+            0,
+            "Command does not open the menu"
+        );
+        assert_eq!(sel_left_of(&h, "a.txt"), 2);
+        assert_eq!(sel_left_of(&h, "sub"), 2, "Command added to the selection");
+    }
+
+    #[test]
+    fn with_no_menu_key_control_click_adds_to_the_selection() {
+        use slint::platform::{Key, PointerEventButton::Left};
+        let h = harness();
+        shown(&h);
+        h.w.set_context_modifier(0);
+        click(&h, row_area(&h, "a.txt", 0), Left);
+        with_key_held(&h, Key::Control, || click(&h, row_area(&h, "sub", 0), Left));
+        assert_eq!(h.w.get_ctx_items().row_count(), 0);
+        assert_eq!(sel_left_of(&h, "a.txt"), 2);
+        assert_eq!(sel_left_of(&h, "sub"), 2);
+    }
+
+    #[test]
+    fn the_menu_key_can_be_alt_or_command() {
+        use slint::platform::{Key, PointerEventButton::Left};
+        // Alt/Option as the menu key; Control is then free for selecting.
+        let h = harness();
+        shown(&h);
+        h.w.set_context_modifier(2);
+        with_key_held(&h, Key::Alt, || click(&h, row_area(&h, "a.txt", 0), Left));
+        assert!(
+            h.w.get_ctx_items().row_count() > 0,
+            "Alt-click should open the menu"
+        );
+        // Command/Windows as the menu key.
+        let h = harness();
+        shown(&h);
+        h.w.set_context_modifier(3);
+        with_key_held(&h, Key::Meta, || click(&h, row_area(&h, "a.txt", 0), Left));
+        assert!(
+            h.w.get_ctx_items().row_count() > 0,
+            "Command-click should open the menu"
+        );
+        // And with the menu key off, none of them do.
+        let h = harness();
+        shown(&h);
+        h.w.set_context_modifier(0);
+        with_key_held(&h, Key::Alt, || click(&h, row_area(&h, "a.txt", 0), Left));
+        assert_eq!(h.w.get_ctx_items().row_count(), 0);
+    }
+
+    #[test]
+    fn right_click_still_works_whatever_the_menu_key_is() {
+        use slint::platform::PointerEventButton::Right;
+        for key in 0..4 {
+            // A fresh window each time: an open popup swallows the next click.
+            let h = harness();
+            shown(&h);
+            h.w.set_context_modifier(key);
+            click(&h, row_area(&h, "a.txt", 0), Right);
+            assert!(
+                h.w.get_ctx_items().row_count() > 0,
+                "right click with setting {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn releasing_the_menu_key_before_the_mouse_does_not_change_the_selection() {
+        use slint::platform::{Key, PointerEventButton::Left, WindowEvent};
+        let h = harness();
+        shown(&h);
+        h.w.set_context_modifier(1);
+        select(&h, "both.txt", 0);
+        h.w.invoke_row_clicked(row(&h, "sub"), 0, false, true); // both.txt and sub
+        let at = row_area(&h, "sub", 0);
+        let win = h.w.window();
+        win.dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Control.into(),
+        });
+        win.dispatch_event(WindowEvent::PointerMoved { position: at });
+        win.dispatch_event(WindowEvent::PointerPressed {
+            position: at,
+            button: Left,
+        });
+        win.dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Control.into(),
+        });
+        win.dispatch_event(WindowEvent::PointerReleased {
+            position: at,
+            button: Left,
+        });
+        assert_eq!(
+            sel_left_of(&h, "both.txt"),
+            2,
+            "the multi-selection is kept"
+        );
+        assert_eq!(sel_left_of(&h, "sub"), 2);
+    }
+
+    #[test]
+    fn the_compare_button_becomes_a_cancel_button_while_comparing() {
+        use i_slint_backend_testing::ElementHandle;
+        let h = harness();
+        h.w.show().unwrap();
+        let label_count =
+            |label: &str| ElementHandle::find_by_accessible_label(&h.w, label).count();
+        assert!(label_count("Compare") >= 1);
+        assert_eq!(label_count("Cancel the comparison"), 0);
+        // While the folders are being scanned…
+        h.w.set_busy(true);
+        assert_eq!(
+            label_count("Compare"),
+            0,
+            "the Compare button is now Cancel"
+        );
+        assert!(label_count("Cancel the comparison") >= 1);
+        // …and again while the contents are being checked.
+        h.w.set_busy(false);
+        h.w.set_deep_running(true);
+        assert!(label_count("Cancel the comparison") >= 1);
+        // Pressing it asks the running work to stop.
+        h.ctrl.borrow_mut().deep_cancel = Some(CancelToken::new());
+        let token = h.ctrl.borrow().deep_cancel.clone().unwrap();
+        ElementHandle::find_by_accessible_label(&h.w, "Cancel the comparison")
+            .next()
+            .unwrap()
+            .invoke_accessible_default_action();
+        assert!(
+            token.is_cancelled(),
+            "the cancel button must stop the check"
+        );
+        h.w.set_deep_running(false);
+        assert!(label_count("Compare") >= 1);
+    }
+
+    #[test]
+    fn the_summary_does_not_claim_identical_while_contents_are_unchecked() {
+        let h = harness();
+        content_fixture(&h);
+        // Two same-size files make the quick pass look identical.
+        let _ = fs::remove_file(h.l.join("a.txt"));
+        let _ = fs::remove_file(h.r.join("r_only.txt"));
+        h.ctrl.borrow_mut().deep_mode = Some(CompareMode::Hash);
+        recompare(&h);
+        assert!(h.w.get_deep_running());
+        let summary = h.w.get_summary();
+        assert!(summary.contains("checking contents"), "{summary}");
+        assert!(!summary.contains("identical."), "{summary}");
+        settle(&h);
+        assert!(!h.w.get_summary().contains("checking contents"));
+    }
+
+    #[test]
+    fn an_empty_view_after_a_comparison_says_so() {
+        let h = harness();
+        assert!(h.w.get_has_result());
+        h.w.set_filter_index(4); // only identical files, but make nothing match
+        let _ = fs::remove_file(h.l.join("both.txt"));
+        recompare(&h);
+        assert!(
+            h.w.get_has_result(),
+            "a result exists even if the view is empty"
+        );
+        let fresh = {
+            let h2 = harness();
+            h2.ctrl.borrow_mut().result = None;
+            rebuild_rows(&h2.ctrl, &h2.w);
+            h2
+        };
+        assert!(!fresh.w.get_has_result());
+    }
+
+    // ---- incremental refresh and the hash cache ----
+
+    fn has_entry(h: &Harness, rel: &str) -> bool {
+        h.ctrl
+            .borrow()
+            .result
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|e| e.rel == Path::new(rel))
+    }
+
+    fn entry_status(h: &Harness, rel: &str) -> Option<Status> {
+        h.ctrl
+            .borrow()
+            .result
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .find(|e| e.rel == Path::new(rel))
+            .map(|e| e.status)
+    }
+
+    /// Add a file the app has not been told about, inside a folder no
+    /// operation will touch. Only a rescan would ever list it.
+    fn plant_unseen_file(h: &Harness) {
+        put(&h.l, "sub/unseen.txt", "unseen");
+    }
+
+    #[test]
+    fn a_copy_refreshes_only_what_it_touched() {
+        let h = harness();
+        plant_unseen_file(&h);
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("copy".into());
+        settle(&h);
+        assert!(h.r.join("a.txt").exists());
+        assert_eq!(entry_status(&h, "a.txt"), Some(Status::Identical));
+        assert!(
+            !has_entry(&h, "sub/unseen.txt"),
+            "untouched folder was rescanned"
+        );
+        // A full compare does see it.
+        recompare(&h);
+        assert!(has_entry(&h, "sub/unseen.txt"));
+    }
+
+    #[test]
+    fn a_move_refreshes_only_what_it_touched() {
+        let h = harness();
+        plant_unseen_file(&h);
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("move".into());
+        settle(&h);
+        assert_eq!(entry_status(&h, "a.txt"), Some(Status::RightOnly));
+        assert!(!has_entry(&h, "sub/unseen.txt"));
+    }
+
+    #[test]
+    fn moving_a_folder_brings_in_everything_inside_it() {
+        let h = harness();
+        put(&h.l, "sub/deep/z.txt", "z");
+        recompare(&h);
+        plant_unseen_file(&h);
+        select(&h, "sub", 0);
+        h.w.invoke_ctx_action("move".into());
+        settle(&h);
+        assert_eq!(entry_status(&h, "sub"), Some(Status::RightOnly));
+        assert_eq!(entry_status(&h, "sub/deep/z.txt"), Some(Status::RightOnly));
+        assert_eq!(entry_status(&h, "sub/s.txt"), Some(Status::RightOnly));
+        // The folder's contents were read from disk, so the late file is there
+        // too, but only because it was inside the folder that moved.
+        assert!(has_entry(&h, "sub/unseen.txt"));
+    }
+
+    #[test]
+    fn a_delete_refreshes_only_what_it_touched() {
+        let h = harness();
+        put(&h.l, "dir/x2.txt", "x2");
+        put(&h.l, "other/o.txt", "o");
+        recompare(&h);
+        put(&h.l, "other/unseen.txt", "unseen");
+        select(&h, "dir", 0);
+        h.w.invoke_ctx_action("delete".into());
+        h.w.invoke_confirm_yes();
+        settle(&h);
+        assert!(!h.l.join("dir").exists());
+        // "dir" still exists on the right, so only the left side went.
+        assert_eq!(entry_status(&h, "dir/y.txt"), Some(Status::RightOnly));
+        assert!(!has_entry(&h, "dir/x.txt") && !has_entry(&h, "dir/x2.txt"));
+        assert!(!has_entry(&h, "other/unseen.txt"));
+    }
+
+    #[test]
+    fn a_rename_refreshes_only_what_it_touched() {
+        let h = harness();
+        plant_unseen_file(&h);
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("rename".into());
+        h.w.set_rename_text("b.txt".into());
+        h.w.invoke_rename_ok();
+        settle(&h);
+        assert!(!has_entry(&h, "a.txt"));
+        assert_eq!(entry_status(&h, "b.txt"), Some(Status::LeftOnly));
+        assert!(!has_entry(&h, "sub/unseen.txt"));
+        assert!(h.w.get_rows().iter().any(|r| r.name == "b.txt"));
+    }
+
+    #[test]
+    fn an_incremental_refresh_matches_a_full_compare() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("copy".into());
+        settle(&h);
+        let incremental: Vec<_> = h
+            .ctrl
+            .borrow()
+            .result
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| (e.rel.clone(), e.status, e.left.clone(), e.right.clone()))
+            .collect();
+        recompare(&h);
+        settle(&h);
+        let full: Vec<_> = h
+            .ctrl
+            .borrow()
+            .result
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| (e.rel.clone(), e.status, e.left.clone(), e.right.clone()))
+            .collect();
+        assert_eq!(incremental, full);
+    }
+
+    #[test]
+    fn a_stale_refresh_falls_back_to_a_full_rescan() {
+        let h = harness();
+        plant_unseen_file(&h);
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("copy".into());
+        let (_, done) = collect_until_done(&h);
+        // The comparison was replaced while the copy ran.
+        recompare(&h);
+        assert!(has_entry(&h, "sub/unseen.txt"));
+        put(&h.l, "sub/later.txt", "later");
+        finish(&h, done);
+        settle(&h);
+        assert!(has_entry(&h, "sub/later.txt"), "should have rescanned");
+        assert_eq!(entry_status(&h, "a.txt"), Some(Status::Identical));
+    }
+
+    #[test]
+    fn the_open_folders_and_status_survive_an_incremental_refresh() {
+        let h = harness();
+        expand(&h, "dir");
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("copy".into());
+        settle(&h);
+        assert!(row_is_open(&h, "dir"));
+        assert!(
+            h.w.get_status().starts_with("Copied"),
+            "{}",
+            h.w.get_status()
+        );
+        assert_eq!(h.w.get_selected_row(), -1);
+    }
+
+    fn use_hash_mode(h: &Harness) {
+        let mut c = h.ctrl.borrow_mut();
+        c.deep_mode = Some(CompareMode::Hash);
+        c.result_mode = CompareMode::Hash;
+    }
+
+    fn cache_lookups(h: &Harness) -> u64 {
+        let c = h.ctrl.borrow();
+        let cache = c.hash_cache.as_ref().expect("cache is on by default");
+        cache.hits() + cache.misses()
+    }
+
+    #[test]
+    fn hash_mode_reuses_remembered_hashes_on_the_next_compare() {
+        let h = harness();
+        content_fixture(&h);
+        use_hash_mode(&h);
+        recompare(&h);
+        settle(&h);
+        assert_eq!(status_of(&h, "sneaky.txt"), "Different");
+        assert_eq!(status_of(&h, "moved.txt"), "Same");
+        let first = cache_lookups(&h);
+        assert!(first >= 4, "both sides of each pair are looked up");
+        assert_eq!(h.ctrl.borrow().hash_cache.as_ref().unwrap().hits(), 0);
+        use_hash_mode(&h);
+        recompare(&h);
+        settle(&h);
+        let c = h.ctrl.borrow();
+        let cache = c.hash_cache.as_ref().unwrap();
+        assert_eq!(cache.hits(), first, "every file came from the cache");
+        assert_eq!(cache.misses(), first);
+        drop(c);
+        assert!(
+            h.w.get_status().contains("reused from the hash cache"),
+            "{}",
+            h.w.get_status()
+        );
+        assert_eq!(status_of(&h, "sneaky.txt"), "Different");
+        assert_eq!(status_of(&h, "moved.txt"), "Same");
+    }
+
+    #[test]
+    fn a_changed_file_is_hashed_again() {
+        let h = harness();
+        content_fixture(&h);
+        use_hash_mode(&h);
+        recompare(&h);
+        settle(&h);
+        // Same size, now genuinely the same bytes, new time.
+        fs::write(h.r.join("sneaky.txt"), "abcd").unwrap();
+        set_mtime(&h.r.join("sneaky.txt"), 5000);
+        use_hash_mode(&h);
+        recompare(&h);
+        settle(&h);
+        assert_eq!(status_of(&h, "sneaky.txt"), "Same");
+    }
+
+    #[test]
+    fn after_a_copy_untouched_files_are_neither_hashed_nor_looked_up() {
+        let h = harness();
+        content_fixture(&h);
+        use_hash_mode(&h);
+        recompare(&h);
+        settle(&h);
+        let before = cache_lookups(&h);
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("copy".into());
+        settle(&h);
+        assert_eq!(cache_lookups(&h), before, "nothing was hashed again");
+        assert_eq!(status_of(&h, "sneaky.txt"), "Different");
+        assert_eq!(status_of(&h, "moved.txt"), "Same");
+        assert_eq!(status_of(&h, "a.txt"), "Same");
+    }
+
+    #[test]
+    fn a_changed_pair_is_rechecked_after_an_operation_but_others_are_not() {
+        let h = harness();
+        content_fixture(&h);
+        use_hash_mode(&h);
+        recompare(&h);
+        settle(&h);
+        // Copy over a different same-size file on the right: it must be
+        // re-evaluated; sneaky.txt (untouched) must not.
+        put(&h.l, "pair.txt", "1111");
+        put(&h.r, "pair.txt", "2222");
+        set_mtime(&h.l.join("pair.txt"), 1000);
+        set_mtime(&h.r.join("pair.txt"), 1000);
+        use_hash_mode(&h);
+        recompare(&h);
+        settle(&h);
+        assert_eq!(status_of(&h, "pair.txt"), "Different");
+        let before = cache_lookups(&h);
+        // Rename on the left makes pair2.txt left-only and pair.txt right-only:
+        // no content check is needed at all.
+        select(&h, "pair.txt", 0);
+        h.w.invoke_ctx_action("rename".into());
+        h.w.set_rename_text("pair2.txt".into());
+        h.w.invoke_rename_ok();
+        settle(&h);
+        assert_eq!(cache_lookups(&h), before);
+        assert_eq!(status_of(&h, "sneaky.txt"), "Different");
+    }
+
+    #[test]
+    fn switching_the_cache_off_stops_reading_and_writing_it() {
+        let h = harness();
+        content_fixture(&h);
+        open_settings_dialog(&h.ctrl, &h.w);
+        h.w.set_settings_use_hash_cache(false);
+        settings_save(&h.ctrl, &h.w);
+        assert!(h.ctrl.borrow().hash_cache.is_none());
+        assert!(!h.ctrl.borrow().settings.use_hash_cache);
+        use_hash_mode(&h);
+        recompare(&h);
+        settle(&h);
+        assert_eq!(status_of(&h, "sneaky.txt"), "Different");
+        assert!(
+            !h.w.get_status().contains("hash cache"),
+            "{}",
+            h.w.get_status()
+        );
+        // And back on.
+        open_settings_dialog(&h.ctrl, &h.w);
+        h.w.set_settings_use_hash_cache(true);
+        settings_save(&h.ctrl, &h.w);
+        assert!(h.ctrl.borrow().hash_cache.is_some());
+    }
+
+    #[test]
+    fn the_settings_dialog_shows_and_clears_the_cache() {
+        let h = harness();
+        content_fixture(&h);
+        use_hash_mode(&h);
+        recompare(&h);
+        settle(&h);
+        open_settings_dialog(&h.ctrl, &h.w);
+        let info = h.w.get_settings_cache_info().to_string();
+        assert!(info.contains("file hashes remembered"), "{info}");
+        assert!(!info.starts_with("0 "), "{info}");
+        h.w.invoke_clear_hash_cache();
+        assert!(h.w.get_settings_cache_info().starts_with("0 "));
+        assert_eq!(h.ctrl.borrow().hash_cache.as_ref().unwrap().len(), 0);
     }
 }

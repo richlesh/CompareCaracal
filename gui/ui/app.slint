@@ -182,9 +182,15 @@ component ToolButton inherits Rectangle {
     // Anchor the tooltip to the button's right edge (for buttons at the right
     // end of the window, so it is not cut off).
     in property <bool> tip-right: false;
+    // Show the tooltip above the button (for buttons at the bottom of the window).
+    in property <bool> tip-above: false;
+    // A smaller button, and a red icon for a destructive action.
+    in property <length> button-size: 32px;
+    in property <length> icon-size: 20px;
+    in property <bool> danger: false;
     callback clicked();
-    width: 32px;
-    height: 32px;
+    width: root.button-size;
+    height: root.button-size;
     border-radius: 6px;
     opacity: root.btn-enabled ? 1.0 : 0.35;
     border-width: 1px;
@@ -210,7 +216,7 @@ component ToolButton inherits Rectangle {
     }
     tip := PopupWindow {
         x: root.tip-right ? root.width - self.width : 0px;
-        y: root.height + 4px;
+        y: root.tip-above ? -26px - 4px : root.height + 4px;
         width: tip-label.preferred-width + 20px;
         height: 26px;
         close-policy: PopupClosePolicy.no-auto-close;
@@ -241,10 +247,10 @@ component ToolButton inherits Rectangle {
         }
     }
     Image {
-        width: 20px;
-        height: 20px;
+        width: root.icon-size;
+        height: root.icon-size;
         source: root.icon;
-        colorize: root.checked ? Theme.highlight-text : Theme.text;
+        colorize: root.danger ? #e5484d : (root.checked ? Theme.highlight-text : Theme.text);
     }
 }
 
@@ -549,6 +555,28 @@ export component MainWindow inherits Window {
     callback highlight-picked(int, string);
     callback highlight-reset();
     in-out property <bool> settings-use-trash: true;
+    // Warn before a hash or byte-by-byte comparison (it can take a while).
+    in-out property <bool> settings-slow-warning: true;
+    // Remember file hashes between comparisons, and what is remembered now.
+    in-out property <bool> settings-use-hash-cache: true;
+    in property <string> settings-cache-info;
+    callback clear-hash-cache();
+    // Background content check (hash / byte by byte) running after the quick
+    // size and date comparison: the file being compared and overall progress.
+    // A copy or move in progress: text naming the file, and how far along.
+    in property <bool> op-running: false;
+    in property <string> op-text;
+    in property <float> op-fraction: 0;
+    callback op-stop();
+    in property <string> confirm-cancel: "Cancel";
+    // A notice with just an OK button.
+    in property <bool> confirm-info: false;
+    in property <bool> deep-running: false;
+    in property <string> deep-text;
+    in property <float> deep-fraction: 0;
+    // Optional "don't show again" box in the confirmation dialog.
+    in property <bool> confirm-skip-option: false;
+    in-out property <bool> confirm-skip: false;
     in-out property <string> status;
 
     // ---- Compare state -------------------------------------------------
@@ -559,6 +587,8 @@ export component MainWindow inherits Window {
     // 0 all, 1 differences, 2 left only, 3 right only, 4 identical
     in-out property <int> filter-index: 1;
     in property <[FolderRow]> rows: [];
+    // A comparison has been made (even if the current view lists nothing).
+    in property <bool> has-result: false;
     in property <bool> busy: false;
     in property <string> progress-text;
     in property <string> summary;
@@ -609,10 +639,36 @@ export component MainWindow inherits Window {
     in-out property <int> license-key-cursor-serial: 0;
 
     callback new-window();
+    // The key that turns a left click into a right click for the item menu
+    // (for a one-button mouse): 0 none, 1 Control, 2 Alt/Option, 3 Windows/Command.
+    in property <int> context-modifier: 0;
+    in property <[string]> context-modifier-names: ["None", "Control", "Alt", "Windows"];
+    in-out property <int> settings-context-index: 0;
+    // A left click that opened the menu is in progress; its release is not a click.
+    property <bool> ctx-from-left: false;
     // Side-by-Side selection and the right-click menu.
     callback row-clicked(int, int, bool, bool);   // row, side (0 left, 1 right), shift, ctrl/cmd
     callback row-context(int, int);               // row, side
     callback ctx-action(string);
+    // Is this click held with the key chosen in Settings for the item menu?
+    pure function is-context-click(m: KeyboardModifiers) -> bool {
+        (root.context-modifier == 1 && m.control)
+            || (root.context-modifier == 2 && m.alt)
+            || (root.context-modifier == 3 && m.meta)
+    }
+    // Control or Command adds to the selection, unless that key opens the menu.
+    pure function is-toggle-click(m: KeyboardModifiers) -> bool {
+        (m.control && root.context-modifier != 1) || (m.meta && root.context-modifier != 3)
+    }
+    // Build the menu for a row and show it at the pointer.
+    function open-context(row: int, side: int, x: length, y: length) {
+        root.ctx-x = x;
+        root.ctx-y = y;
+        root.row-context(row, side);
+        if root.ctx-items.length > 0 {
+            ctx-pop.show();
+        }
+    }
     in-out property <length> ctx-x: 0px;
     in-out property <length> ctx-y: 0px;
     in property <[CtxItem]> ctx-items: [];
@@ -791,18 +847,21 @@ export component MainWindow inherits Window {
             }
             Rectangle { horizontal-stretch: 1; }
             ToolButton {
-                icon: root.busy ? @image-url("icons/stop.svg") : @image-url("icons/compare-run.svg");
-                label: root.busy ? "Cancel the comparison" : "Compare";
+                // While a comparison runs the button becomes a red X that cancels it.
+                icon: (root.busy || root.deep-running) ? @image-url("icons/op-stop-x.svg") : @image-url("icons/compare-run.svg");
+                danger: root.busy || root.deep-running;
+                label: (root.busy || root.deep-running) ? "Cancel the comparison" : "Compare";
                 tip-right: true;
                 clicked => {
-                    if root.busy { root.cancel-compare(); } else { root.compare(); }
+                    if root.busy || root.deep-running { root.cancel-compare(); } else { root.compare(); }
                 }
             }
             ToolButton {
                 icon: @image-url("icons/sync-run.svg");
                 label: "Synchronize…";
                 tip-right: true;
-                btn-enabled: !root.busy && root.rows.length > 0;
+                // Not while contents are still being checked: those results are provisional.
+                btn-enabled: !root.busy && !root.deep-running && root.rows.length > 0;
                 clicked => { root.open-sync(); }
             }
         }
@@ -966,7 +1025,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 if root.rows.length == 0 && !root.busy: Text {
-                    text: "Choose two folders and press Compare.";
+                    text: root.has-result ? "Nothing to show in this view. Change the Show or filter buttons to see more." : "Choose two folders and press Compare.";
                     color: Theme.muted-text;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -1027,19 +1086,29 @@ export component MainWindow inherits Window {
                         height: 24px;
                         property <length> half: (self.width - 1px) / 2;
                         // One mouse area per list: plain, Shift and Ctrl/Cmd clicks
-                        // select; a right click opens the item menu.
+                        // select; a right click (or a left click held with the key
+                        // chosen in Settings) opens the item menu.
                         TouchArea {
                             x: 0px;
                             width: parent.half;
                             pointer-event(e) => {
-                                if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
-                                    root.row-clicked(i, 0, e.modifiers.shift, e.modifiers.control || e.modifiers.meta);
+                                if e.button == PointerEventButton.left && root.is-context-click(e.modifiers) {
+                                    // Left click with the menu key: same as a right click.
+                                    if e.kind == PointerEventKind.down {
+                                        root.ctx-from-left = true;
+                                        root.open-context(i, 0, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                    } else if e.kind == PointerEventKind.up {
+                                        root.ctx-from-left = false;
+                                    }
+                                } else if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
+                                    if root.ctx-from-left {
+                                        root.ctx-from-left = false;
+                                    } else {
+                                        root.row-clicked(i, 0, e.modifiers.shift, root.is-toggle-click(e.modifiers));
+                                    }
                                 }
                                 if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
-                                    root.ctx-x = self.absolute-position.x + self.mouse-x;
-                                    root.ctx-y = self.absolute-position.y + self.mouse-y;
-                                    root.row-context(i, 0);
-                                    if root.ctx-items.length > 0 { ctx-pop.show(); }
+                                    root.open-context(i, 0, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                 }
                             }
                             double-clicked => { root.row-double-clicked(i); }
@@ -1048,14 +1117,23 @@ export component MainWindow inherits Window {
                             x: parent.half + 1px;
                             width: parent.half;
                             pointer-event(e) => {
-                                if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
-                                    root.row-clicked(i, 1, e.modifiers.shift, e.modifiers.control || e.modifiers.meta);
+                                if e.button == PointerEventButton.left && root.is-context-click(e.modifiers) {
+                                    // Left click with the menu key: same as a right click.
+                                    if e.kind == PointerEventKind.down {
+                                        root.ctx-from-left = true;
+                                        root.open-context(i, 1, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                    } else if e.kind == PointerEventKind.up {
+                                        root.ctx-from-left = false;
+                                    }
+                                } else if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
+                                    if root.ctx-from-left {
+                                        root.ctx-from-left = false;
+                                    } else {
+                                        root.row-clicked(i, 1, e.modifiers.shift, root.is-toggle-click(e.modifiers));
+                                    }
                                 }
                                 if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
-                                    root.ctx-x = self.absolute-position.x + self.mouse-x;
-                                    root.ctx-y = self.absolute-position.y + self.mouse-y;
-                                    root.row-context(i, 1);
-                                    if root.ctx-items.length > 0 { ctx-pop.show(); }
+                                    root.open-context(i, 1, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                 }
                             }
                             double-clicked => { root.row-double-clicked(i); }
@@ -1096,7 +1174,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 if root.rows.length == 0 && !root.busy: Text {
-                    text: "Choose two folders and press Compare.";
+                    text: root.has-result ? "Nothing to show in this view. Change the Show or filter buttons to see more." : "Choose two folders and press Compare.";
                     color: Theme.muted-text;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -1104,15 +1182,65 @@ export component MainWindow inherits Window {
             }
         }
 
-        HorizontalBox {
-            padding: 0px;
-            Text {
-                horizontal-stretch: 1;
-                text: root.busy ? root.progress-text : (root.status != "" ? root.status : root.summary);
-                color: Theme.muted-text;
-                overflow: elide;
+        // ---- Status bar ---------------------------------------------------
+        Rectangle {
+            height: 26px;
+            background: Theme.card-bg;
+            border-radius: 4px;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 12px;
+                if root.op-running: Rectangle {
+                    width: 22px;
+                    ToolButton {
+                        y: (parent.height - self.height) / 2;
+                        icon: @image-url("icons/op-stop-x.svg");
+                        label: "Stop";
+                        button-size: 22px;
+                        icon-size: 14px;
+                        danger: true;
+                        tip-above: true;
+                        clicked => { root.op-stop(); }
+                    }
+                }
+                // The progress bar, right after the stop button. It fills from the
+                // left edge to the right, in the Highlight color.
+                if root.deep-running || root.op-running: Rectangle {
+                    width: 150px;
+                    progress-track := Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: Theme.border;
+                        clip: true;
+                        progress-fill := Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            height: parent.height;
+                            width: parent.width * clamp(root.op-running ? root.op-fraction : root.deep-fraction, 0, 1);
+                            background: Theme.highlight;
+                        }
+                    }
+                }
+                // What is being worked on (the file name), after the bar.
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.busy ? root.progress-text
+                        : (root.op-running ? root.op-text
+                        : (root.deep-running ? root.deep-text
+                        : (root.status != "" ? root.status : root.summary)));
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.busy ? "" : root.summary;
+                    color: Theme.muted-text;
+                    vertical-alignment: center;
+                    visible: root.status != "" || root.deep-running || root.op-running;
+                }
             }
-            Text { text: root.busy ? "" : root.summary; color: Theme.muted-text; visible: root.status != ""; }
         }
     }
     }
@@ -1160,9 +1288,13 @@ export component MainWindow inherits Window {
                 spacing: 10px;
                 Text { text: root.confirm-title; font-size: 18px; font-weight: 700; horizontal-alignment: center; color: Theme.text; wrap: word-wrap; }
                 Text { text: root.confirm-message; color: Theme.text; wrap: word-wrap; }
+                if root.confirm-skip-option: CheckBox {
+                    text: "Don't show this again";
+                    checked <=> root.confirm-skip;
+                }
                 HorizontalBox {
                     alignment: end;
-                    Button { text: "Cancel"; clicked => { root.confirm-no(); } }
+                    if !root.confirm-info: Button { text: root.confirm-cancel; clicked => { root.confirm-no(); } }
                     Button { text: root.confirm-ok; primary: true; clicked => { root.confirm-yes(); } }
                 }
             }
@@ -1579,6 +1711,41 @@ export component MainWindow inherits Window {
                 CheckBox {
                     text: "Move deleted files to the Trash";
                     checked <=> root.settings-use-trash;
+                }
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Text { text: "Item menu click"; color: Theme.text; vertical-alignment: center; }
+                    ComboBox {
+                        horizontal-stretch: 1;
+                        model: root.context-modifier-names;
+                        current-index <=> root.settings-context-index;
+                    }
+                }
+                Text {
+                    text: "A left click holding this key opens the right-click menu (for one-button mice).";
+                    color: Theme.muted-text;
+                    wrap: word-wrap;
+                }
+                CheckBox {
+                    text: "Warn before hash and byte-by-byte comparisons";
+                    checked <=> root.settings-slow-warning;
+                }
+                CheckBox {
+                    text: "Remember file hashes between comparisons";
+                    checked <=> root.settings-use-hash-cache;
+                }
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.settings-cache-info;
+                        color: Theme.muted-text;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+                    Button { text: "Clear hash cache"; clicked => { root.clear-hash-cache(); } }
                 }
                 Text {
                     text: "Highlight colors (" + (root.settings-theme-index == 1 ? "Dark" : "Light") + " theme)";

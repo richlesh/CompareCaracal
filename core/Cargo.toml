@@ -19,6 +19,8 @@ globset.workspace = true
 rayon.workspace = true
 filetime.workspace = true
 trash.workspace = true
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+dirs.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

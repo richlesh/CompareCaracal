@@ -40,7 +40,6 @@ New code is what is specific to comparing: the engine, the diff views, merge, an
 - **Themes, About, Settings, License, native menus** per section 1.
 
 ### v2 (after 1.0)
-- **Persistent hash cache** in a central SQLite database (see section 3a).
 - Three-way merge (base, left, right) with a conflict list.
 - Binary/hex compare, image compare (side-by-side, overlay, pixel diff).
 - Remote sides: SFTP (reusing ideas from TransferJaguar), then S3-compatible storage.
@@ -89,9 +88,14 @@ Key design points:
 6. **Text handling.** Read as bytes, detect encoding (BOM then `chardetng`/`encoding_rs`), preserve original encoding and line endings on save. Files above a size limit (default 50 MB) fall back to hash/byte compare with a notice.
 7. **Diff algorithm.** `similar` crate (Myers/patience) for lines, with a word/char diff on changed line pairs. Hunk list is the single model used by rendering, navigation, and merge.
 
-### 3a. Hash cache (v2)
+### 3a. Hash cache (implemented)
 
-Not in v1: v1 hashes fresh on every content compare. In v2 add a `HashCache` trait in `core` with a SQLite
+Implemented in `core/src/hashcache.rs`. Design notes follow. The key is the absolute file path (volume identity
+is not used yet); the stamp is size + mtime ns + inode + ctime ns (size and mtime on Windows); a hash is stored only
+if the stamp is unchanged after reading. GUI Settings has a switch and "Clear hash cache"; the CLI has
+`--no-cache` and `clear-cache`. Not done: the "verify with fresh hash" option for Sync.
+
+Original plan: add a `HashCache` trait in `core` with a SQLite
 implementation (`rusqlite`) stored in the per-user data directory. Decided against per-folder
 `.comparecaracal/checksums.json` files: they pollute compared/synced trees, fail on read-only media, go stale
 silently, can be tampered with, and need locking.
@@ -211,7 +215,7 @@ Follow the existing model: GPL-3.0-or-later source, with the license key unlocki
 3. Three-way merge and SFTP: deferred to v2.
 4. CLI: shipped to end users in all packages.
 5. Licensing: same GPL-3.0-or-later plus supporter-key model as SpaceServal.
-6. Hash cache: central SQLite database, v2.
+6. Hash cache: central SQLite database (done), plus incremental refresh after copy, move, rename and delete (`DiffResult::refresh_entries`).
 
 Still open: GitHub repo name/URL for `repository` in Cargo.toml (currently placeholder `yourname`, as in the other projects).
 

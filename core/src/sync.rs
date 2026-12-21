@@ -251,12 +251,14 @@ pub struct ExecOptions {
     pub delete_mode: DeleteMode,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ExecProgress {
     pub actions_done: usize,
     pub actions_total: usize,
     pub bytes_done: u64,
     pub bytes_total: u64,
+    /// The item being worked on, relative to the compare roots.
+    pub current: PathBuf,
 }
 
 #[derive(Debug, Default)]
@@ -264,6 +266,24 @@ pub struct Report {
     pub succeeded: usize,
     pub failed: Vec<(PathBuf, String)>,
     pub bytes_copied: u64,
+    /// Files (and links) copied.
+    pub files: usize,
+    /// Folders created or merged into.
+    pub folders: usize,
+    /// Items deleted.
+    pub deleted: usize,
+    /// Files left alone because the other side already had the same size and
+    /// modification time (set by the copy and move helpers).
+    pub skipped: usize,
+    /// Stopped by the user before the end; what is counted above was done.
+    pub cancelled: bool,
+    /// Every path (relative to the roots) that was written, created or
+    /// removed, or whose change was attempted. Enough to refresh a compare
+    /// result without rescanning.
+    pub touched: Vec<PathBuf>,
+    /// The files that were copied successfully, so both sides are now known
+    /// to hold the same bytes.
+    pub copied: Vec<PathBuf>,
 }
 
 fn safe_join(root: &Path, rel: &Path) -> Result<PathBuf> {
@@ -283,8 +303,9 @@ fn safe_join(root: &Path, rel: &Path) -> Result<PathBuf> {
 
 /// Execute the selected actions. A failure is recorded in the report and
 /// execution continues with the next action. Cancelling stops between
-/// actions (and mid-file, leaving no partial file at the destination).
-pub fn execute(
+/// actions (and mid-file, leaving no partial file at the destination) and
+/// returns what was done so far, with `cancelled` set.
+pub fn execute_partial(
     plan: &[Action],
     left: &Path,
     right: &Path,
@@ -302,7 +323,25 @@ pub fn execute(
     let root = |s: Side| if s == Side::Left { left } else { right };
 
     for (i, a) in todo.iter().enumerate() {
-        cancel.check()?;
+        if cancel.is_cancelled() {
+            report.cancelled = true;
+            return Ok(report);
+        }
+        // Say which item is starting, before any (possibly long) work on it.
+        progress(ExecProgress {
+            actions_done: i,
+            actions_total: todo.len(),
+            bytes_done,
+            bytes_total,
+            current: a.rel.clone(),
+        });
+        // A folder that is already there is merged into, not "created".
+        let folder_existed = match &a.kind {
+            ActionKind::MakeDir { on } => safe_join(root(*on), &a.rel)
+                .map(|p| p.is_dir())
+                .unwrap_or(false),
+            _ => false,
+        };
         let res: Result<u64> = (|| match &a.kind {
             ActionKind::MakeDir { on } => {
                 let p = safe_join(root(*on), &a.rel)?;
@@ -318,6 +357,7 @@ pub fn execute(
                         actions_total: todo.len(),
                         bytes_done: bytes_done + n,
                         bytes_total,
+                        current: a.rel.clone(),
                     })
                 })
             }
@@ -328,13 +368,29 @@ pub fn execute(
             }
             ActionKind::Skip => Ok(0),
         })();
+        if a.kind != ActionKind::Skip {
+            report.touched.push(a.rel.clone());
+        }
         match res {
             Ok(n) => {
                 report.succeeded += 1;
                 report.bytes_copied += n;
                 bytes_done += a.bytes;
+                match a.kind {
+                    ActionKind::Copy { .. } => {
+                        report.files += 1;
+                        report.copied.push(a.rel.clone());
+                    }
+                    ActionKind::MakeDir { .. } if !folder_existed => report.folders += 1,
+                    ActionKind::MakeDir { .. } => {}
+                    ActionKind::Delete { .. } => report.deleted += 1,
+                    ActionKind::Skip => {}
+                }
             }
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(Error::Cancelled) => {
+                report.cancelled = true;
+                return Ok(report);
+            }
             Err(e) => report.failed.push((a.rel.clone(), e.to_string())),
         }
         progress(ExecProgress {
@@ -342,9 +398,27 @@ pub fn execute(
             actions_total: todo.len(),
             bytes_done,
             bytes_total,
+            current: a.rel.clone(),
         });
     }
     Ok(report)
+}
+
+/// Like [`execute_partial`], but a stop is an `Err(Cancelled)`.
+pub fn execute(
+    plan: &[Action],
+    left: &Path,
+    right: &Path,
+    opts: &ExecOptions,
+    cancel: &CancelToken,
+    progress: &(dyn Fn(ExecProgress) + Sync),
+) -> Result<Report> {
+    let report = execute_partial(plan, left, right, opts, cancel, progress)?;
+    if report.cancelled {
+        Err(Error::Cancelled)
+    } else {
+        Ok(report)
+    }
 }
 
 fn delete_path(p: &Path, is_dir: bool, mode: DeleteMode) -> Result<()> {

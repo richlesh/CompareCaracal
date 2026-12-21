@@ -38,17 +38,86 @@ pub fn scan_dir(
     filter: &CompiledFilter,
     follow_symlinks: bool,
     cancel: &CancelToken,
-    mut on_error: impl FnMut(&Error),
+    on_error: impl FnMut(&Error),
 ) -> Result<Vec<ScanEntry>> {
     let md = std::fs::metadata(root).map_err(|e| Error::io(root, e))?;
     if !md.is_dir() {
         return Err(Error::Other(format!("{} is not a folder", root.display())));
     }
+    walk(root, root, 1, filter, follow_symlinks, cancel, on_error)
+}
+
+/// Scan only what lies under `root/rel` (not `rel` itself). Entry paths are
+/// still relative to `root`. A missing or non-folder `rel` yields nothing.
+pub fn scan_subtree(
+    root: &Path,
+    rel: &Path,
+    filter: &CompiledFilter,
+    follow_symlinks: bool,
+    cancel: &CancelToken,
+    on_error: impl FnMut(&Error),
+) -> Result<Vec<ScanEntry>> {
+    let start = root.join(rel);
+    if !std::fs::metadata(&start)
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        return Ok(Vec::new());
+    }
+    walk(root, &start, 1, filter, follow_symlinks, cancel, on_error)
+}
+
+/// Metadata of one path, in the form a scan would record it. `None` when the
+/// path does not exist or cannot be read; unreadable (as opposed to missing)
+/// paths are also reported through `on_error`.
+pub fn meta_of(path: &Path, follow_symlinks: bool, on_error: impl FnOnce(&Error)) -> Option<Meta> {
+    let md = if follow_symlinks {
+        std::fs::metadata(path)
+    } else {
+        std::fs::symlink_metadata(path)
+    };
+    let md = match md {
+        Ok(m) => m,
+        Err(e) => {
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) {
+                on_error(&Error::io(path, e));
+            }
+            return None;
+        }
+    };
+    let ft = md.file_type();
+    let (kind, link_target) = if ft.is_symlink() {
+        (EntryKind::Symlink, std::fs::read_link(path).ok())
+    } else if ft.is_dir() {
+        (EntryKind::Dir, None)
+    } else {
+        (EntryKind::File, None)
+    };
+    Some(Meta {
+        kind,
+        size: if kind == EntryKind::File { md.len() } else { 0 },
+        mtime: md.modified().ok(),
+        link_target,
+    })
+}
+
+fn walk(
+    root: &Path,
+    start: &Path,
+    min_depth: usize,
+    filter: &CompiledFilter,
+    follow_symlinks: bool,
+    cancel: &CancelToken,
+    mut on_error: impl FnMut(&Error),
+) -> Result<Vec<ScanEntry>> {
     let mut out = Vec::new();
-    let walker = WalkDir::new(root)
+    let walker = WalkDir::new(start)
         .follow_links(follow_symlinks)
         .sort_by_file_name()
-        .min_depth(1)
+        .min_depth(min_depth)
         .into_iter()
         .filter_entry(|e| {
             let rel = e.path().strip_prefix(root).unwrap_or(e.path());

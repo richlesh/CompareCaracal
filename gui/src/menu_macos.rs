@@ -29,6 +29,7 @@ const ID_ABOUT: &str = "app.about";
 const ID_SETTINGS: &str = "app.settings";
 const ID_LICENSE: &str = "help.license";
 const ID_NEW: &str = "file.new";
+const ID_QUIT: &str = "app.quit";
 const ID_COMPARE: &str = "file.compare";
 const ID_SYNC: &str = "file.sync";
 // Recents items are "recent.<index>"; "recent.clear" empties the list.
@@ -95,6 +96,14 @@ pub fn install(window: &MainWindow) -> Menu {
         true,
         Some(Accelerator::new(Some(Modifiers::META), Code::Comma)),
     );
+    // Our own Quit (Cmd-Q) instead of the system's, so the app can refuse while
+    // a copy, move or delete is running.
+    let quit_item = MenuItem::with_id(
+        ID_QUIT,
+        "Quit CompareCaracal",
+        true,
+        Some(Accelerator::new(Some(Modifiers::META), Code::KeyQ)),
+    );
     menu.append(&app_menu).unwrap();
     app_menu
         .append_items(&[
@@ -108,7 +117,7 @@ pub fn install(window: &MainWindow) -> Menu {
             &PredefinedMenuItem::hide_others(None),
             &PredefinedMenuItem::show_all(None),
             &PredefinedMenuItem::separator(),
-            &PredefinedMenuItem::quit(None),
+            &quit_item,
         ])
         .unwrap();
 
@@ -242,6 +251,7 @@ fn dispatch(window: &MainWindow, id: &MenuId) {
         ID_SETTINGS => window.invoke_open_settings(),
         ID_LICENSE => window.invoke_open_license(),
         ID_NEW => window.invoke_new_window(),
+        ID_QUIT => window.invoke_quit(),
         ID_COMPARE => window.invoke_compare(),
         ID_SYNC => window.invoke_open_sync(),
         ID_CUT => window.invoke_edit_cut(),

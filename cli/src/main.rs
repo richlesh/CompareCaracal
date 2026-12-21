@@ -6,6 +6,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use comparecaracal_core::compare::Phase;
+use comparecaracal_core::hashcache::{HashCache, SqliteHashCache, DEFAULT_MAX_ENTRIES};
 use comparecaracal_core::sync::{
     build_plan, execute, summarize, Action, ActionKind, DeleteMode, ExecOptions, Side, SyncMode,
 };
@@ -18,6 +19,7 @@ use comparecaracal_core::{
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Parser)]
@@ -39,9 +41,11 @@ enum Cmd {
     Diff(DiffArgs),
     /// Synchronize two folders.
     Sync(SyncArgs),
+    /// Delete every hash remembered for `--mode hash`.
+    ClearCache,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ModeArg {
     /// Size and modified time.
     Metadata,
@@ -82,6 +86,9 @@ struct Common {
     /// Follow symbolic links instead of comparing the link itself.
     #[arg(long)]
     follow_symlinks: bool,
+    /// Do not read or write the hash cache (`--mode hash` only).
+    #[arg(long)]
+    no_cache: bool,
 }
 
 #[derive(Args)]
@@ -168,7 +175,49 @@ fn options(c: &Common) -> Result<CompareOptions> {
             show_hidden: c.hidden,
         },
         follow_symlinks: c.follow_symlinks,
+        hash_cache: if c.no_cache || c.mode != ModeArg::Hash {
+            None
+        } else {
+            open_cache()
+        },
     })
+}
+
+/// Where hashes are remembered. `COMPARECARACAL_CACHE_DB` overrides the
+/// default per-user location.
+fn cache_path() -> Option<PathBuf> {
+    std::env::var_os("COMPARECARACAL_CACHE_DB")
+        .map(PathBuf::from)
+        .or_else(SqliteHashCache::default_path)
+}
+
+/// The hash cache, or `None` (with a warning) when it cannot be opened, so a
+/// broken cache never stops a compare.
+fn open_cache() -> Option<Arc<dyn HashCache>> {
+    let path = cache_path()?;
+    match SqliteHashCache::open(&path, DEFAULT_MAX_ENTRIES) {
+        Ok(c) => Some(Arc::new(c)),
+        Err(e) => {
+            eprintln!("warning: hash cache unavailable: {e}");
+            None
+        }
+    }
+}
+
+fn cmd_clear_cache() -> Result<ExitCode> {
+    let Some(path) = cache_path() else {
+        bail!("no cache location is available");
+    };
+    if !path.exists() {
+        println!("hash cache is already empty");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let cache =
+        SqliteHashCache::open(&path, DEFAULT_MAX_ENTRIES).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let n = cache.len();
+    cache.clear();
+    println!("cleared {n} remembered hashes");
+    Ok(ExitCode::SUCCESS)
 }
 
 fn status_label(e: &DiffEntry) -> &'static str {
@@ -416,6 +465,7 @@ fn main() -> ExitCode {
         Cmd::Compare(a) => cmd_compare(a),
         Cmd::Diff(a) => cmd_diff(a),
         Cmd::Sync(a) => cmd_sync(a),
+        Cmd::ClearCache => cmd_clear_cache(),
     };
     match r {
         Ok(code) => code,

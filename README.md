@@ -20,6 +20,15 @@ Platforms: Linux (x64, arm64), Windows (x64, arm64) and macOS (arm64).
   which side is newer. Folders collapse and expand.
   - **Compare by** size and modified time (fast, with a timestamp tolerance for
     FAT and network shares), BLAKE3 content hash, or byte for byte.
+  - **Hash cache**: hash comparisons remember each file's hash in a small
+    database in your per-user cache folder (never inside the folders you
+    compare). A hash is reused only while the file's size, modified time and,
+    on macOS and Linux, inode and change time are all unchanged, so repeat
+    comparisons skip reading files that did not change. Settings can turn it
+    off or clear it.
+  - **Quick refresh**: after a copy, move, rename or delete, only the items
+    that changed are looked at again. Folders you did not touch are not
+    rescanned, hashed or compared byte for byte.
   - **Named filters**: save sets of include/exclude patterns for files and
     folders (plus a "show hidden files" option) and switch between them from the
     funnel button in the toolbar. The active filter's name sits beside the
@@ -53,12 +62,16 @@ comparecaracal compare <left> <right> [--mode metadata|hash|bytes]
                        [--include GLOB]... [--exclude GLOB]... [--hidden]
                        [--exclude-file GLOB]... [--include-folder GLOB]...
                        [--exclude-folder GLOB]...
-                       [--tolerance SECONDS] [--all] [--json]
+                       [--tolerance SECONDS] [--all] [--json] [--no-cache]
 comparecaracal diff <left-file> <right-file> [--ignore-space exact|trim|all]
                        [--ignore-case] [--context N]
 comparecaracal sync <left> <right> --sync mirror-ltr|mirror-rtl|update-ltr|update-rtl|two-way
                        [--dry-run] [--yes] [--permanent]
 ```
+
+`--mode hash` remembers hashes between runs; `--no-cache` turns that off and
+`comparecaracal clear-cache` forgets them. `COMPARECARACAL_CACHE_DB` moves the
+database.
 
 Exit status: `0` no differences, `1` differences found (or some sync actions
 failed), `2` error. `sync` asks for confirmation unless `--yes` or `--dry-run`
@@ -80,6 +93,7 @@ CompareCaracal/
 │       ├── scan.rs        # directory walker
 │       ├── filter.rs      # include / exclude globs, hidden files
 │       ├── hash.rs        # BLAKE3 hashing, byte comparison
+│       ├── hashcache.rs   # SQLite cache of file hashes
 │       ├── textdiff.rs    # side-by-side line diff + intra-line ranges
 │       ├── merge.rs       # copy a difference, atomic text save
 │       └── sync.rs        # plan builder + executor
