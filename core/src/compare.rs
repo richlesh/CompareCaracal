@@ -1196,8 +1196,9 @@ mod tests {
         let second = run(&l, &r, &opts);
         assert_eq!((cache.hits(), cache.misses()), (8, 8));
         assert_eq!(view(&first), view(&second));
-        // A changed file is re-hashed and noticed.
-        write(&r.join("f0"), "diff", 1000);
+        // A changed file is re-hashed and noticed. The time changes too:
+        // Windows has no change time to catch a same-size, same-time edit.
+        write(&r.join("f0"), "diff", 1001);
         let third = run(&l, &r, &opts);
         assert_eq!(status(&third, "f0"), Status::Different);
         assert_eq!(cache.misses(), 9);

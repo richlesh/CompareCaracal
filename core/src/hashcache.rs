@@ -417,6 +417,25 @@ mod tests {
         assert_eq!(c.hits(), 0);
     }
 
+    /// An edit that keeps both size and modified time is still noticed on
+    /// Unix, where the stamp includes the change time.
+    #[cfg(unix)]
+    #[test]
+    fn same_size_same_time_edit_is_noticed_by_the_change_time() {
+        let (d, p) = db();
+        let c = SqliteHashCache::open(&p, 100).unwrap();
+        let t = CancelToken::new();
+        let f = file(d.path(), "a", b"aaaa");
+        set_file_mtime(&f, FileTime::from_unix_time(1_000_000, 0)).unwrap();
+        let h1 = hash_file_cached(Some(&c), &f, &t).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&f, b"bbbb").unwrap();
+        set_file_mtime(&f, FileTime::from_unix_time(1_000_000, 0)).unwrap();
+        let h2 = hash_file_cached(Some(&c), &f, &t).unwrap();
+        assert_ne!(h1, h2);
+        assert_eq!(c.hits(), 0);
+    }
+
     #[test]
     fn persists_across_reopen() {
         let (d, p) = db();
