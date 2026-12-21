@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=CompareCaracal
+Comment=CompareCaracal desktop application
+Exec=comparecaracal-gui %U
+Icon=comparecaracal
+Terminal=false
+Categories=Utility;

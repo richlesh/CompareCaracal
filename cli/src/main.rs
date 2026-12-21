@@ -1,0 +1,416 @@
+//! `comparecaracal`: command-line folder compare, file diff and sync.
+//!
+//! Exit status: 0 = no differences, 1 = differences found (or, for `sync`,
+//! some actions failed), 2 = error.
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use comparecaracal_core::compare::Phase;
+use comparecaracal_core::sync::{
+    build_plan, execute, summarize, Action, ActionKind, DeleteMode, ExecOptions, Side, SyncMode,
+};
+use comparecaracal_core::textdiff::{
+    diff_text, looks_binary, RowKind, TextDiffOptions, Whitespace,
+};
+use comparecaracal_core::{
+    compare_dirs, CancelToken, CompareMode, CompareOptions, DiffEntry, Filter, Newer, Status,
+};
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(
+    name = "comparecaracal",
+    version,
+    about = "Compare, diff and sync folders and files"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Compare two folders and list the differences.
+    Compare(CompareArgs),
+    /// Show a line diff of two text files.
+    Diff(DiffArgs),
+    /// Synchronize two folders.
+    Sync(SyncArgs),
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ModeArg {
+    /// Size and modified time.
+    Metadata,
+    /// Size and BLAKE3 content hash.
+    Hash,
+    /// Size and byte-for-byte contents.
+    Bytes,
+}
+
+#[derive(Args)]
+struct Common {
+    left: PathBuf,
+    right: PathBuf,
+    /// How to decide that two files are the same.
+    #[arg(long, value_enum, default_value = "metadata")]
+    mode: ModeArg,
+    /// Only compare files matching this glob (repeatable).
+    #[arg(long)]
+    include: Vec<String>,
+    /// Skip files and folders matching this glob (repeatable).
+    #[arg(long)]
+    exclude: Vec<String>,
+    /// Include names that start with a dot.
+    #[arg(long)]
+    hidden: bool,
+    /// Modified times closer than this many seconds count as equal.
+    #[arg(long, default_value_t = 2.0)]
+    tolerance: f64,
+    /// Follow symbolic links instead of comparing the link itself.
+    #[arg(long)]
+    follow_symlinks: bool,
+}
+
+#[derive(Args)]
+struct CompareArgs {
+    #[command(flatten)]
+    common: Common,
+    /// Also list identical entries.
+    #[arg(long)]
+    all: bool,
+    /// Print JSON instead of text.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SpaceArg {
+    Exact,
+    Trim,
+    All,
+}
+
+#[derive(Args)]
+struct DiffArgs {
+    left: PathBuf,
+    right: PathBuf,
+    /// How to treat whitespace differences.
+    #[arg(long, value_enum, default_value = "exact")]
+    ignore_space: SpaceArg,
+    #[arg(long)]
+    ignore_case: bool,
+    /// Lines of unchanged context around each difference.
+    #[arg(long, default_value_t = 3)]
+    context: usize,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SyncArg {
+    /// Make the right folder identical to the left.
+    MirrorLtr,
+    /// Make the left folder identical to the right.
+    MirrorRtl,
+    /// Copy new and newer items left to right. Never deletes.
+    UpdateLtr,
+    /// Copy new and newer items right to left. Never deletes.
+    UpdateRtl,
+    /// Copy new and newer items in both directions. Never deletes.
+    TwoWay,
+}
+
+#[derive(Args)]
+struct SyncArgs {
+    #[command(flatten)]
+    common: Common,
+    /// What kind of synchronization to perform.
+    #[arg(long, value_enum)]
+    sync: SyncArg,
+    /// Show the plan and exit without changing anything.
+    #[arg(long)]
+    dry_run: bool,
+    /// Do not ask for confirmation.
+    #[arg(long, short = 'y')]
+    yes: bool,
+    /// Delete permanently instead of moving to the trash.
+    #[arg(long)]
+    permanent: bool,
+}
+
+fn options(c: &Common) -> Result<CompareOptions> {
+    if !(c.tolerance.is_finite() && c.tolerance >= 0.0) {
+        bail!("--tolerance must be a non-negative number");
+    }
+    Ok(CompareOptions {
+        mode: match c.mode {
+            ModeArg::Metadata => CompareMode::Metadata,
+            ModeArg::Hash => CompareMode::Hash,
+            ModeArg::Bytes => CompareMode::Bytes,
+        },
+        mtime_tolerance: Duration::from_secs_f64(c.tolerance),
+        filter: Filter {
+            include: c.include.clone(),
+            exclude: c.exclude.clone(),
+            show_hidden: c.hidden,
+        },
+        follow_symlinks: c.follow_symlinks,
+    })
+}
+
+fn status_label(e: &DiffEntry) -> &'static str {
+    match (e.status, e.newer) {
+        (Status::Identical, _) => "same",
+        (Status::LeftOnly, _) => "left only",
+        (Status::RightOnly, _) => "right only",
+        (Status::TypeMismatch, _) => "type differs",
+        (Status::Error, _) => "error",
+        (Status::Different, Some(Newer::Left)) => "left newer",
+        (Status::Different, Some(Newer::Right)) => "right newer",
+        (Status::Different, None) => "different",
+    }
+}
+
+fn run_compare(c: &Common) -> Result<(comparecaracal_core::DiffResult, CompareOptions)> {
+    let opts = options(c)?;
+    let show_progress = std::io::stderr().is_terminal();
+    let result = compare_dirs(&c.left, &c.right, &opts, &CancelToken::new(), &|p| {
+        if show_progress && p.phase == Phase::Comparing && p.total > 0 {
+            eprint!("\rcomparing {}/{}", p.done, p.total);
+            if p.done == p.total {
+                eprintln!();
+            }
+        }
+    })
+    .map_err(|e| anyhow::anyhow!(e))?;
+    Ok((result, opts))
+}
+
+fn cmd_compare(a: CompareArgs) -> Result<ExitCode> {
+    let (res, _) = run_compare(&a.common)?;
+    let counts = res.counts();
+    if a.json {
+        let entries: Vec<_> = res
+            .entries
+            .iter()
+            .filter(|e| a.all || e.status != Status::Identical)
+            .map(|e| {
+                serde_json::json!({
+                    "path": e.rel.to_string_lossy(),
+                    "status": status_label(e),
+                    "folder": e.is_dir(),
+                    "left_size": e.left.as_ref().map(|m| m.size),
+                    "right_size": e.right.as_ref().map(|m| m.size),
+                    "error": e.error,
+                })
+            })
+            .collect();
+        let out = serde_json::json!({
+            "identical": res.is_identical(),
+            "counts": {
+                "identical": counts.identical, "different": counts.different,
+                "left_only": counts.left_only, "right_only": counts.right_only,
+                "type_mismatch": counts.mismatch, "error": counts.error,
+            },
+            "scan_errors": res.errors,
+            "entries": entries,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        for e in &res.entries {
+            if !a.all && e.status == Status::Identical {
+                continue;
+            }
+            let slash = if e.is_dir() { "/" } else { "" };
+            let mut line = format!("{:<12} {}{}", status_label(e), e.rel.display(), slash);
+            if let Some(err) = &e.error {
+                line.push_str(&format!("  ({err})"));
+            }
+            println!("{line}");
+        }
+        for err in &res.errors {
+            eprintln!("warning: {err}");
+        }
+        println!(
+            "{} different, {} left only, {} right only, {} identical{}",
+            counts.different + counts.mismatch,
+            counts.left_only,
+            counts.right_only,
+            counts.identical,
+            if counts.error > 0 {
+                format!(", {} errors", counts.error)
+            } else {
+                String::new()
+            }
+        );
+    }
+    Ok(if res.is_identical() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn read_text(p: &Path) -> Result<String> {
+    let bytes = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+    if looks_binary(&bytes) {
+        bail!("{} looks like a binary file", p.display());
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn cmd_diff(a: DiffArgs) -> Result<ExitCode> {
+    let (l, r) = (read_text(&a.left)?, read_text(&a.right)?);
+    let diff = diff_text(
+        &l,
+        &r,
+        &TextDiffOptions {
+            whitespace: match a.ignore_space {
+                SpaceArg::Exact => Whitespace::Exact,
+                SpaceArg::Trim => Whitespace::Trim,
+                SpaceArg::All => Whitespace::All,
+            },
+            ignore_case: a.ignore_case,
+        },
+    );
+    if diff.is_identical() {
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("--- {}\n+++ {}", a.left.display(), a.right.display());
+    // Print each hunk with context, merging hunks whose context overlaps.
+    let n = diff.rows.len();
+    let mut show = vec![false; n];
+    for h in &diff.hunks {
+        let from = h.start.saturating_sub(a.context);
+        let to = (h.end + a.context).min(n);
+        show[from..to].iter_mut().for_each(|s| *s = true);
+    }
+    let mut last_shown = true;
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for (i, row) in diff.rows.iter().enumerate() {
+        if !show[i] {
+            last_shown = false;
+            continue;
+        }
+        if !last_shown {
+            writeln!(out, "@@")?;
+            last_shown = true;
+        }
+        let l = row.left.as_ref();
+        let r = row.right.as_ref();
+        match row.kind {
+            RowKind::Equal => writeln!(out, "  {}", l.unwrap().text)?,
+            RowKind::Changed => {
+                writeln!(out, "- {}", l.unwrap().text)?;
+                writeln!(out, "+ {}", r.unwrap().text)?;
+            }
+            RowKind::LeftOnly => writeln!(out, "- {}", l.unwrap().text)?,
+            RowKind::RightOnly => writeln!(out, "+ {}", r.unwrap().text)?,
+        }
+    }
+    Ok(ExitCode::from(1))
+}
+
+fn describe(a: &Action) -> String {
+    let what = match &a.kind {
+        ActionKind::Copy { from: Side::Left } => "copy  left -> right".to_string(),
+        ActionKind::Copy { from: Side::Right } => "copy  right -> left".to_string(),
+        ActionKind::MakeDir { on: Side::Left } => "mkdir on left".to_string(),
+        ActionKind::MakeDir { on: Side::Right } => "mkdir on right".to_string(),
+        ActionKind::Delete { on: Side::Left } => "delete from left".to_string(),
+        ActionKind::Delete { on: Side::Right } => "delete from right".to_string(),
+        ActionKind::Skip => "skip".to_string(),
+    };
+    match &a.note {
+        Some(n) => format!("{what:<20} {}  ({n})", a.rel.display()),
+        None => format!("{what:<20} {}", a.rel.display()),
+    }
+}
+
+fn cmd_sync(a: SyncArgs) -> Result<ExitCode> {
+    let mode = match a.sync {
+        SyncArg::MirrorLtr => SyncMode::Mirror { from: Side::Left },
+        SyncArg::MirrorRtl => SyncMode::Mirror { from: Side::Right },
+        SyncArg::UpdateLtr => SyncMode::Update { from: Side::Left },
+        SyncArg::UpdateRtl => SyncMode::Update { from: Side::Right },
+        SyncArg::TwoWay => SyncMode::TwoWay,
+    };
+    let (res, _) = run_compare(&a.common)?;
+    let plan = build_plan(&res, mode);
+    for act in &plan {
+        println!("{}", describe(act));
+    }
+    let s = summarize(&plan);
+    println!(
+        "{} copies ({} bytes), {} folders, {} deletions, {} skipped",
+        s.copies, s.bytes, s.dirs, s.deletes, s.skipped
+    );
+    if s.copies + s.dirs + s.deletes == 0 {
+        println!("Nothing to do.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if a.dry_run {
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !a.yes {
+        if !std::io::stdin().is_terminal() {
+            bail!("refusing to change files without confirmation; pass --yes or --dry-run");
+        }
+        eprint!("Proceed? [y/N] ");
+        std::io::stderr().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("Cancelled.");
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+    let report = execute(
+        &plan,
+        &a.common.left,
+        &a.common.right,
+        &ExecOptions {
+            delete_mode: if a.permanent {
+                DeleteMode::Permanent
+            } else {
+                DeleteMode::Trash
+            },
+        },
+        &CancelToken::new(),
+        &|_| {},
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
+    for (p, err) in &report.failed {
+        eprintln!("failed: {}: {err}", p.display());
+    }
+    println!(
+        "{} done, {} failed, {} bytes copied",
+        report.succeeded,
+        report.failed.len(),
+        report.bytes_copied
+    );
+    Ok(if report.failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let r = match cli.command {
+        Cmd::Compare(a) => cmd_compare(a),
+        Cmd::Diff(a) => cmd_diff(a),
+        Cmd::Sync(a) => cmd_sync(a),
+    };
+    match r {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}

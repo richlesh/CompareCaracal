@@ -1,0 +1,24 @@
+[package]
+name = "comparecaracal-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Compare, diff and sync engine for CompareCaracal (no UI dependencies)"
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+similar.workspace = true
+blake3.workspace = true
+walkdir.workspace = true
+globset.workspace = true
+rayon.workspace = true
+filetime.workspace = true
+trash.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

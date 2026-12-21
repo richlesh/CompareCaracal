@@ -1,0 +1,276 @@
+// Side-by-side text diff window.
+//
+// A single ListView holds one row per screen line, each row drawing the left
+// and right halves together, so both panes scroll in lockstep and only the
+// visible rows are instantiated (virtualized). The Rust side supplies the rows.
+
+import { Button, CheckBox, ComboBox, ListView, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export struct DiffSeg {
+    text: string,
+    changed: bool,
+}
+
+export struct DiffRow {
+    // 0 equal, 1 changed, 2 left only, 3 right only
+    kind: int,
+    left-no: string,
+    right-no: string,
+    left-text: string,
+    right-text: string,
+    left-segs: [DiffSeg],
+    right-segs: [DiffSeg],
+    has-left: bool,
+    has-right: bool,
+    // Index of the difference this row starts, or -1 for other rows.
+    hunk: int,
+}
+
+// One half (left or right) of a diff row.
+component Half inherits Rectangle {
+    in property <int> kind;
+    in property <bool> present;
+    in property <string> number;
+    in property <string> text;
+    in property <[DiffSeg]> segs;
+    in property <string> mono;
+    // Which side this half is: its tint applies for kinds 1 (both), plus 2 for
+    // the left half and 3 for the right half.
+    in property <bool> is-left;
+
+    clip: true;
+    background: !root.present ? Theme.diff-filler
+        : (root.kind == 1 || (root.is-left && root.kind == 2) || (!root.is-left && root.kind == 3))
+            ? Theme.diff-bg(root.kind == 1 ? 1 : (root.is-left ? 2 : 3))
+            : transparent;
+
+    HorizontalLayout {
+        spacing: 0px;
+        Text {
+            width: 56px;
+            text: root.number;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            color: Theme.gutter-text;
+            font-family: root.mono;
+            font-size: 12px;
+        }
+        Rectangle { width: 8px; }
+        if root.segs.length == 0: Text {
+            horizontal-stretch: 1;
+            text: root.text;
+            vertical-alignment: center;
+            color: Theme.text;
+            font-family: root.mono;
+            font-size: 13px;
+            overflow: clip;
+            wrap: no-wrap;
+        }
+        if root.segs.length > 0: HorizontalLayout {
+            horizontal-stretch: 1;
+            alignment: start;
+            spacing: 0px;
+            for seg in root.segs: Rectangle {
+                background: seg.changed ? Theme.diff-changed-strong : transparent;
+                Text {
+                    text: seg.text;
+                    vertical-alignment: center;
+                    color: Theme.text;
+                    font-family: root.mono;
+                    font-size: 13px;
+                    wrap: no-wrap;
+                }
+            }
+        }
+    }
+}
+
+export component TextDiffWindow inherits Window {
+    title: root.window-title;
+    in property <string> window-title: "Compare Files";
+    preferred-width: 1100px;
+    preferred-height: 700px;
+    min-width: 600px;
+    min-height: 300px;
+    icon: root.window-icon;
+    background: Theme.window-bg;
+
+    in property <bool> theme-dark: true;
+    in property <length> base-font-size: 15px;
+    default-font-size: root.base-font-size;
+    in property <image> window-icon;
+    in property <string> mono: "Menlo";
+
+    init => {
+        Theme.dark = root.theme-dark;
+        Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    changed theme-dark => {
+        Theme.dark = root.theme-dark;
+        Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    in property <string> left-title;
+    in property <string> right-title;
+    in property <[DiffRow]> rows: [];
+    in property <string> status;
+    in property <int> diff-count: 0;
+    // Row to scroll to; bump goto-serial to request it.
+    in property <int> goto-row: 0;
+    in property <int> goto-serial: 0;
+    // 0 = exact, 1 = ignore leading/trailing, 2 = ignore all whitespace
+    in-out property <int> whitespace-index: 0;
+    in-out property <bool> ignore-case: false;
+    in property <bool> editable: false;
+    in property <bool> dirty-left: false;
+    in property <bool> dirty-right: false;
+    in property <bool> can-undo: false;
+    in property <bool> show-discard: false;
+
+    callback copy-hunk(int, bool);
+    callback save-left();
+    callback save-right();
+    callback undo();
+    callback discard-close();
+    callback cancel-close();
+    callback options-changed();
+    callback next-diff();
+    callback prev-diff();
+
+    property <length> row-height: 20px;
+
+    changed goto-serial => {
+        lv.content-y = -(max(0, root.goto-row - 3) * root.row-height);
+    }
+
+    VerticalBox {
+        padding: 8px;
+        spacing: 6px;
+
+        HorizontalBox {
+            padding: 0px;
+            spacing: 8px;
+            Button { text: "Previous Difference"; enabled: root.diff-count > 0; clicked => { root.prev-diff(); } }
+            Button { text: "Next Difference"; enabled: root.diff-count > 0; clicked => { root.next-diff(); } }
+            Text { text: "Whitespace"; vertical-alignment: center; color: Theme.text; }
+            ComboBox {
+                model: ["Exact", "Ignore leading/trailing", "Ignore all"];
+                current-index <=> root.whitespace-index;
+                selected(v) => { root.options-changed(); }
+            }
+            CheckBox {
+                text: "Ignore case";
+                checked <=> root.ignore-case;
+                toggled => { root.options-changed(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: "Undo"; enabled: root.can-undo; clicked => { root.undo(); } }
+            Button { text: "Save Left"; enabled: root.dirty-left; clicked => { root.save-left(); } }
+            Button { text: "Save Right"; enabled: root.dirty-right; clicked => { root.save-right(); } }
+        }
+
+        // Pane titles.
+        HorizontalLayout {
+            spacing: 0px;
+            height: 22px;
+            Rectangle {
+                horizontal-stretch: 1;
+                clip: true;
+                Text { x: 64px; text: root.left-title; color: Theme.muted-text; vertical-alignment: center; overflow: elide; width: parent.width - 64px; }
+            }
+            Rectangle { width: 44px; }
+            Rectangle {
+                horizontal-stretch: 1;
+                clip: true;
+                Text { x: 64px; text: root.right-title; color: Theme.muted-text; vertical-alignment: center; overflow: elide; width: parent.width - 64px; }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            border-width: 1px;
+            border-color: Theme.border;
+            lv := ListView {
+                for row in root.rows: Rectangle {
+                    height: root.row-height;
+                    // Fixed geometry (not stretch factors) so every row lays out
+                    // identically regardless of its text width.
+                    property <length> half: (self.width - 44px) / 2;
+                    Half {
+                        x: 0px;
+                        width: parent.half;
+                        height: parent.height;
+                        is-left: true;
+                        kind: row.kind;
+                        present: row.has-left;
+                        number: row.left-no;
+                        text: row.left-text;
+                        segs: row.left-segs;
+                        mono: root.mono;
+                    }
+                    Rectangle {
+                        x: parent.half;
+                        width: 44px;
+                        height: parent.height;
+                        background: Theme.diff-filler;
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 4px;
+                            if row.hunk >= 0 && root.editable: TouchArea {
+                                width: 20px;
+                                mouse-cursor: pointer;
+                                clicked => { root.copy-hunk(row.hunk, true); }
+                                Text { text: "»"; font-size: 18px; color: Theme.link; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            if row.hunk >= 0 && root.editable: TouchArea {
+                                width: 20px;
+                                mouse-cursor: pointer;
+                                clicked => { root.copy-hunk(row.hunk, false); }
+                                Text { text: "«"; font-size: 18px; color: Theme.link; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                    Half {
+                        x: parent.half + 44px;
+                        width: parent.half;
+                        height: parent.height;
+                        is-left: false;
+                        kind: row.kind;
+                        present: row.has-right;
+                        number: row.right-no;
+                        text: row.right-text;
+                        segs: row.right-segs;
+                        mono: root.mono;
+                    }
+                }
+            }
+        }
+
+        Text { text: root.status; color: Theme.muted-text; }
+    }
+
+    if root.show-discard: Rectangle {
+        background: Theme.scrim;
+        TouchArea { }
+        Rectangle {
+            width: 340px;
+            height: dcol.preferred-height + 32px;
+            background: Theme.card-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            dcol := VerticalBox {
+                padding: 16px;
+                spacing: 10px;
+                Text { text: "Discard unsaved changes?"; font-weight: 700; horizontal-alignment: center; color: Theme.text; }
+                Text { text: "This window has changes that have not been saved."; wrap: word-wrap; horizontal-alignment: center; color: Theme.muted-text; }
+                HorizontalBox {
+                    alignment: center;
+                    Button { text: "Keep Editing"; clicked => { root.cancel-close(); } }
+                    Button { text: "Discard"; clicked => { root.discard-close(); } }
+                }
+            }
+        }
+    }
+}

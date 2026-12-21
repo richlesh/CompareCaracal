@@ -1,0 +1,129 @@
+use std::fs;
+use std::process::Command;
+
+fn bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_comparecaracal"))
+}
+
+fn trees() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    let l = d.path().join("l");
+    let r = d.path().join("r");
+    fs::create_dir_all(&l).unwrap();
+    fs::create_dir_all(&r).unwrap();
+    (d, l, r)
+}
+
+#[test]
+fn compare_exit_codes() {
+    let (_d, l, r) = trees();
+    fs::write(l.join("a.txt"), "x").unwrap();
+    fs::write(r.join("a.txt"), "x").unwrap();
+    let s = bin()
+        .args(["compare", "--mode", "bytes"])
+        .arg(&l)
+        .arg(&r)
+        .output()
+        .unwrap();
+    assert_eq!(
+        s.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&s.stderr)
+    );
+    fs::write(r.join("a.txt"), "y").unwrap();
+    let s = bin()
+        .args(["compare", "--mode", "bytes"])
+        .arg(&l)
+        .arg(&r)
+        .output()
+        .unwrap();
+    assert_eq!(s.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&s.stdout).contains("a.txt"));
+}
+
+#[test]
+fn compare_missing_folder_is_error_2() {
+    let (_d, l, r) = trees();
+    let s = bin()
+        .arg("compare")
+        .arg(l.join("nope"))
+        .arg(&r)
+        .output()
+        .unwrap();
+    assert_eq!(s.status.code(), Some(2));
+}
+
+#[test]
+fn compare_json() {
+    let (_d, l, r) = trees();
+    fs::write(l.join("only.txt"), "x").unwrap();
+    let s = bin()
+        .args(["compare", "--json"])
+        .arg(&l)
+        .arg(&r)
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&s.stdout).unwrap();
+    assert_eq!(v["identical"], false);
+    assert_eq!(v["counts"]["left_only"], 1);
+    assert_eq!(v["entries"][0]["status"], "left only");
+}
+
+#[test]
+fn diff_prints_changes() {
+    let (_d, l, r) = trees();
+    fs::write(l.join("f"), "a\nb\nc\n").unwrap();
+    fs::write(r.join("f"), "a\nB\nc\n").unwrap();
+    let s = bin()
+        .arg("diff")
+        .arg(l.join("f"))
+        .arg(r.join("f"))
+        .output()
+        .unwrap();
+    assert_eq!(s.status.code(), Some(1));
+    let out = String::from_utf8_lossy(&s.stdout);
+    assert!(out.contains("- b") && out.contains("+ B"), "{out}");
+}
+
+#[test]
+fn sync_requires_confirmation_without_tty() {
+    let (_d, l, r) = trees();
+    fs::write(l.join("a.txt"), "x").unwrap();
+    let s = bin()
+        .args(["sync", "--sync", "mirror-ltr"])
+        .arg(&l)
+        .arg(&r)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(s.status.code(), Some(2));
+    assert!(!r.join("a.txt").exists());
+}
+
+#[test]
+fn sync_dry_run_then_yes() {
+    let (_d, l, r) = trees();
+    fs::write(l.join("a.txt"), "x").unwrap();
+    let dry = bin()
+        .args(["sync", "--sync", "mirror-ltr", "--dry-run"])
+        .arg(&l)
+        .arg(&r)
+        .output()
+        .unwrap();
+    assert_eq!(dry.status.code(), Some(0));
+    assert!(!r.join("a.txt").exists());
+    let go = bin()
+        .args(["sync", "--sync", "mirror-ltr", "--yes", "--permanent"])
+        .arg(&l)
+        .arg(&r)
+        .output()
+        .unwrap();
+    assert_eq!(
+        go.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&go.stderr)
+    );
+    assert_eq!(fs::read_to_string(r.join("a.txt")).unwrap(), "x");
+}

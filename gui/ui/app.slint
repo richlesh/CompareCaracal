@@ -1,0 +1,650 @@
+// CompareCaracal main window (Slint).
+//
+// Folder compare view plus the shared Glowing Cat dialogs: About, Splash
+// (donation nag), License Key and Settings, and the Sync dialog.
+
+import {
+    Button,
+    CheckBox,
+    ComboBox,
+    ListView,
+    VerticalBox,
+    HorizontalBox,
+    Palette,
+} from "std-widgets.slint";
+import { Theme, Hyperlink, DialogScrim, ClipField } from "theme.slint";
+import { TextDiffWindow, DiffRow, DiffSeg } from "diff.slint";
+
+// Re-exported so the Rust controller can instantiate them.
+export { Theme, TextDiffWindow, DiffRow, DiffSeg }
+
+// One visible row of the folder view. Built by the Rust controller.
+export struct FolderRow {
+    name: string,
+    depth: int,
+    is-dir: bool,
+    expanded: bool,
+    status: string,
+    // 0 identical, 1 different, 2 left only, 3 right only, 4 type differs, 5 error
+    kind: int,
+    // 0 none, 1 left is newer, 2 right is newer
+    newer: int,
+    left-size: string,
+    left-time: string,
+    right-size: string,
+    right-time: string,
+}
+
+// One line of the sync plan shown in the Sync dialog.
+export struct PlanRow {
+    checked: bool,
+    selectable: bool,
+    text: string,
+    // 0 copy, 1 folder, 2 delete, 3 skipped/info
+    kind: int,
+}
+
+export component MainWindow inherits Window {
+    title: "CompareCaracal";
+    preferred-width: 1180px;
+    preferred-height: 720px;
+    min-width: 760px;
+    min-height: 420px;
+    icon: root.window-icon;
+    background: Theme.window-bg;
+
+    in property <bool> theme-dark: true;
+    in property <length> base-font-size: 15px;
+    default-font-size: root.base-font-size;
+
+    init => {
+        Theme.dark = root.theme-dark;
+        Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    changed theme-dark => {
+        Theme.dark = root.theme-dark;
+        Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    // ---- Dialog state --------------------------------------------------
+    in property <image> app-icon;
+    in property <image> window-icon;
+    in property <string> app-version;
+    in property <bool> show-about: false;
+    in property <bool> about-licensed: false;
+    in property <bool> show-splash: false;
+    in property <bool> show-license: false;
+    in-out property <string> license-email;
+    in-out property <string> license-key;
+    in property <bool> license-valid: false;
+    in property <string> license-msg;
+    in property <bool> show-settings: false;
+    in-out property <int> settings-theme-index: 1;
+    in-out property <int> settings-font-index: 0;
+    in-out property <int> settings-mode-index: 0;
+    in-out property <bool> settings-show-hidden: false;
+    in-out property <bool> settings-use-trash: true;
+    in-out property <string> status;
+
+    // ---- Compare state -------------------------------------------------
+    in-out property <string> left-path;
+    in-out property <string> right-path;
+    in-out property <string> exclude-patterns;
+    // 0 size+time, 1 content hash, 2 byte by byte
+    in-out property <int> mode-index: 0;
+    // 0 all, 1 differences, 2 left only, 3 right only, 4 identical
+    in-out property <int> filter-index: 1;
+    in-out property <bool> show-hidden: false;
+    in property <[FolderRow]> rows: [];
+    in property <bool> busy: false;
+    in property <string> progress-text;
+    in property <string> summary;
+    in-out property <int> selected-row: -1;
+
+    callback compare();
+    callback cancel-compare();
+    callback browse-left();
+    callback browse-right();
+    callback swap-sides();
+    callback filter-changed();
+    callback row-double-clicked(int);
+    callback toggle-dir(int);
+
+    // ---- Sync dialog state ---------------------------------------------
+    in property <bool> show-sync: false;
+    in-out property <int> sync-mode-index: 0;
+    in property <[PlanRow]> plan-rows: [];
+    in property <string> sync-summary;
+    in property <bool> sync-has-deletes: false;
+    in property <bool> sync-running: false;
+    in property <string> sync-progress;
+    callback open-sync();
+    callback sync-mode-changed();
+    callback plan-toggled(int, bool);
+    callback sync-run();
+    callback sync-cancel();
+
+    // True on platforms that use the Slint declarative menu bar (Windows and
+    // Linux). On macOS the native menu bar is built with muda in Rust.
+    in property <bool> use-slint-menubar: false;
+
+    // Edit-menu broadcast to the focused ClipField (1=cut 2=copy 3=paste 4=select all).
+    property <int> edit-op: 0;
+    property <int> edit-serial: 0;
+    in-out property <int> license-key-cursor-serial: 0;
+
+    callback open-settings();
+    callback open-license();
+    callback open-about();
+    callback quit();
+    callback open-url(string);
+    callback about-ok();
+    callback splash-dismiss();
+    callback license-cancel();
+    callback license-key-edited();
+    callback license-save();
+    callback settings-cancel();
+    callback settings-save();
+    callback theme-changed(int);
+    callback font-size-changed(int);
+
+    callback edit-cut();
+    callback edit-copy();
+    callback edit-paste();
+    callback edit-select-all();
+    edit-cut => { root.edit-op = 1; root.edit-serial += 1; }
+    edit-copy => { root.edit-op = 2; root.edit-serial += 1; }
+    edit-paste => { root.edit-op = 3; root.edit-serial += 1; }
+    edit-select-all => { root.edit-op = 4; root.edit-serial += 1; }
+
+    if root.use-slint-menubar: MenuBar {
+        Menu {
+            title: "CompareCaracal";
+            MenuItem { title: "About CompareCaracal"; activated => { root.open-about(); } }
+            MenuItem { title: "Settings…"; activated => { root.open-settings(); } }
+            MenuItem { title: "Quit"; activated => { root.quit(); } }
+        }
+        Menu {
+            title: "File";
+            MenuItem { title: "Compare"; activated => { root.compare(); } }
+            MenuItem { title: "Synchronize…"; activated => { root.open-sync(); } }
+            MenuItem { title: "Close Window"; activated => { root.quit(); } }
+        }
+        Menu {
+            title: "Edit";
+            MenuItem { title: "Cut"; activated => { root.edit-cut(); } }
+            MenuItem { title: "Copy"; activated => { root.edit-copy(); } }
+            MenuItem { title: "Paste"; activated => { root.edit-paste(); } }
+            MenuItem { title: "Select All"; activated => { root.edit-select-all(); } }
+        }
+        Menu {
+            title: "Help";
+            MenuItem { title: "License Key…"; activated => { root.open-license(); } }
+        }
+    }
+
+    VerticalBox {
+        padding: 10px;
+        spacing: 8px;
+
+        // ---- Paths ------------------------------------------------------
+        HorizontalBox {
+            padding: 0px;
+            spacing: 6px;
+            ClipField {
+                horizontal-stretch: 1;
+                placeholder-text: "Left folder";
+                text <=> root.left-path;
+                edit-op: root.edit-op;
+                edit-serial: root.edit-serial;
+                accepted => { root.compare(); }
+            }
+            Button { text: "Browse…"; clicked => { root.browse-left(); } }
+            Button { text: "⇄"; clicked => { root.swap-sides(); } }
+            ClipField {
+                horizontal-stretch: 1;
+                placeholder-text: "Right folder";
+                text <=> root.right-path;
+                edit-op: root.edit-op;
+                edit-serial: root.edit-serial;
+                accepted => { root.compare(); }
+            }
+            Button { text: "Browse…"; clicked => { root.browse-right(); } }
+        }
+
+        // ---- Options ----------------------------------------------------
+        HorizontalBox {
+            padding: 0px;
+            spacing: 8px;
+            Text { text: "Compare by"; vertical-alignment: center; color: Theme.text; }
+            ComboBox {
+                model: ["Size and time", "Content hash", "Byte by byte"];
+                current-index <=> root.mode-index;
+            }
+            Text { text: "Show"; vertical-alignment: center; color: Theme.text; }
+            ComboBox {
+                model: ["All", "Differences", "Left only", "Right only", "Identical"];
+                current-index <=> root.filter-index;
+                selected(v) => { root.filter-changed(); }
+            }
+            Text { text: "Exclude"; vertical-alignment: center; color: Theme.text; }
+            ClipField {
+                horizontal-stretch: 1;
+                min-width: 120px;
+                placeholder-text: "*.o, node_modules, build/out";
+                text <=> root.exclude-patterns;
+                edit-op: root.edit-op;
+                edit-serial: root.edit-serial;
+                accepted => { root.compare(); }
+            }
+            CheckBox { text: "Hidden"; checked <=> root.show-hidden; }
+            if !root.busy: Button { text: "Compare"; primary: true; clicked => { root.compare(); } }
+            if root.busy: Button { text: "Cancel"; clicked => { root.cancel-compare(); } }
+            Button { text: "Sync…"; enabled: !root.busy && root.rows.length > 0; clicked => { root.open-sync(); } }
+        }
+
+        // ---- Column headers ----------------------------------------------
+        Rectangle {
+            height: 24px;
+            background: Theme.card-bg;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 8px;
+                Text { horizontal-stretch: 1; text: "Name"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                Text { width: 80px; text: "Left size"; font-weight: 700; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
+                Text { width: 150px; text: "Left modified"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                Text { width: 100px; text: "Status"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                Text { width: 80px; text: "Right size"; font-weight: 700; color: Theme.text; horizontal-alignment: right; vertical-alignment: center; }
+                Text { width: 150px; text: "Right modified"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+            }
+        }
+
+        // ---- Rows -------------------------------------------------------
+        Rectangle {
+            vertical-stretch: 1;
+            border-width: 1px;
+            border-color: Theme.border;
+            ListView {
+                for r[i] in root.rows: Rectangle {
+                    height: 24px;
+                    background: i == root.selected-row ? Theme.highlight
+                        : Theme.status-bg(r.kind);
+                    touch := TouchArea {
+                        clicked => { root.selected-row = i; }
+                        double-clicked => { root.row-double-clicked(i); }
+                    }
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 8px;
+                        // Name with indentation and a folder disclosure marker.
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 0px;
+                            Rectangle { width: r.depth * 16px; }
+                            Rectangle {
+                                width: 18px;
+                                if r.is-dir: TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.toggle-dir(i); }
+                                    Text {
+                                        text: r.expanded ? "v" : ">";
+                                        color: Theme.muted-text;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            Text {
+                                text: r.name + (r.is-dir ? "/" : "");
+                                color: i == root.selected-row ? Theme.highlight-text : Theme.text;
+                                font-weight: r.is-dir ? 700 : 400;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                        Text {
+                            width: 80px;
+                            text: r.left-size;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            font-weight: r.newer == 1 ? 700 : 400;
+                            color: i == root.selected-row ? Theme.highlight-text : Theme.text;
+                        }
+                        Text {
+                            width: 150px;
+                            text: r.left-time;
+                            vertical-alignment: center;
+                            font-weight: r.newer == 1 ? 700 : 400;
+                            color: i == root.selected-row ? Theme.highlight-text : Theme.text;
+                        }
+                        Text {
+                            width: 100px;
+                            text: r.status;
+                            vertical-alignment: center;
+                            font-weight: 700;
+                            color: i == root.selected-row ? Theme.highlight-text : Theme.status-fg(r.kind);
+                        }
+                        Text {
+                            width: 80px;
+                            text: r.right-size;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            font-weight: r.newer == 2 ? 700 : 400;
+                            color: i == root.selected-row ? Theme.highlight-text : Theme.text;
+                        }
+                        Text {
+                            width: 150px;
+                            text: r.right-time;
+                            vertical-alignment: center;
+                            font-weight: r.newer == 2 ? 700 : 400;
+                            color: i == root.selected-row ? Theme.highlight-text : Theme.text;
+                        }
+                    }
+                }
+            }
+            if root.rows.length == 0 && !root.busy: Text {
+                text: "Choose two folders and press Compare.";
+                color: Theme.muted-text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        HorizontalBox {
+            padding: 0px;
+            Text {
+                horizontal-stretch: 1;
+                text: root.busy ? root.progress-text : (root.status != "" ? root.status : root.summary);
+                color: Theme.muted-text;
+                overflow: elide;
+            }
+            Text { text: root.busy ? "" : root.summary; color: Theme.muted-text; visible: root.status != ""; }
+        }
+    }
+
+    // ---- Sync -----------------------------------------------------------
+    if root.show-sync: DialogScrim {
+        dismiss => { }
+        Rectangle {
+            width: min(root.width - 40px, 820px);
+            height: min(root.height - 40px, 600px);
+            background: Theme.card-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            VerticalBox {
+                padding: 16px;
+                spacing: 8px;
+                Text { text: "Synchronize"; font-size: 18px; font-weight: 700; horizontal-alignment: center; color: Theme.text; }
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Text { text: "Mode"; vertical-alignment: center; color: Theme.text; }
+                    ComboBox {
+                        horizontal-stretch: 1;
+                        enabled: !root.sync-running;
+                        model: [
+                            "Mirror left to right (right becomes a copy of left)",
+                            "Mirror right to left (left becomes a copy of right)",
+                            "Update right from left (copy new and newer, never delete)",
+                            "Update left from right (copy new and newer, never delete)",
+                            "Two-way (copy new and newer both ways, never delete)",
+                        ];
+                        current-index <=> root.sync-mode-index;
+                        selected(v) => { root.sync-mode-changed(); }
+                    }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    ListView {
+                        for p[i] in root.plan-rows: Rectangle {
+                            height: 26px;
+                            background: p.kind == 2 ? Theme.status-bg(5) : transparent;
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                spacing: 6px;
+                                CheckBox {
+                                    width: 28px;
+                                    enabled: p.selectable && !root.sync-running;
+                                    checked: p.checked;
+                                    toggled => { root.plan-toggled(i, self.checked); }
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: p.text;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    color: p.kind == 2 ? Theme.error-text : (p.kind == 3 ? Theme.muted-text : Theme.text);
+                                }
+                            }
+                        }
+                    }
+                    if root.plan-rows.length == 0: Text {
+                        text: "Nothing to do.";
+                        color: Theme.muted-text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Text { text: root.sync-summary; color: root.sync-has-deletes ? Theme.error-text : Theme.text; wrap: word-wrap; }
+                if root.sync-running: Text { text: root.sync-progress; color: Theme.muted-text; }
+                HorizontalBox {
+                    alignment: end;
+                    Button { text: root.sync-running ? "Stop" : "Cancel"; clicked => { root.sync-cancel(); } }
+                    Button { text: "Synchronize"; primary: true; enabled: !root.sync-running && root.plan-rows.length > 0; clicked => { root.sync-run(); } }
+                }
+            }
+        }
+    }
+
+    // ---- About ----------------------------------------------------------
+    if root.show-about: DialogScrim {
+        dismiss => { root.about-ok(); }
+        Rectangle {
+            width: 280px;
+            height: about-col.preferred-height + 32px;
+            background: Theme.card-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            about-col := VerticalBox {
+                alignment: center;
+                spacing: 6px;
+                padding: 16px;
+                HorizontalBox {
+                    padding: 0px;
+                    alignment: center;
+                    Image { source: root.app-icon; width: 96px; height: 96px; }
+                }
+                Text { text: "CompareCaracal"; font-size: 20px; font-weight: 700; horizontal-alignment: center; }
+                Text { text: "Version " + root.app-version; color: Theme.muted-text; horizontal-alignment: center; }
+                Text { text: "©2026 Richard Lesh"; color: Theme.muted-text; horizontal-alignment: center; }
+                Text { text: "Built with Slint"; color: Theme.muted-text; horizontal-alignment: center; }
+                Hyperlink {
+                    text: "Glowing Cat Software";
+                    url: "https://glowingcat.com/CompareCaracal.html";
+                    open-url(u) => { root.open-url(u); }
+                }
+                Hyperlink {
+                    text: "Report issues on GitHub";
+                    url: "https://github.com/richlesh/CompareCaracal/issues";
+                    open-url(u) => { root.open-url(u); }
+                }
+                if root.about-licensed: Text {
+                    text: "Thank you for donating to\nGlowing Cat Software!";
+                    color: Theme.text;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+                HorizontalBox {
+                    padding: 0px;
+                    alignment: center;
+                    Button { text: "OK"; min-width: 90px; clicked => { root.about-ok(); } }
+                }
+            }
+        }
+    }
+
+    // ---- Splash (startup / donation nag) --------------------------------
+    if root.show-splash: DialogScrim {
+        dismiss => { root.splash-dismiss(); }
+        Rectangle {
+            width: 280px;
+            height: splash-col.preferred-height + 32px;
+            background: Theme.card-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            splash-col := VerticalBox {
+                alignment: center;
+                spacing: 6px;
+                padding: 16px;
+                HorizontalBox {
+                    padding: 0px;
+                    alignment: center;
+                    Image { source: root.app-icon; width: 96px; height: 96px; }
+                }
+                Text { text: "CompareCaracal"; font-size: 20px; font-weight: 700; horizontal-alignment: center; }
+                Text { text: "Version " + root.app-version; color: Theme.muted-text; horizontal-alignment: center; }
+                HorizontalBox {
+                    padding: 0px;
+                    alignment: center;
+                    Text {
+                        text: "If you enjoy using this product please consider donating to help fund this and other open source projects.";
+                        color: Theme.text;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                        max-width: 200px;
+                    }
+                }
+                Hyperlink {
+                    text: "Donate at Glowing Cat Software";
+                    url: "https://glowingcat.com/CompareCaracal.html";
+                    open-url(u) => { root.open-url(u); }
+                }
+                HorizontalBox {
+                    padding: 0px;
+                    alignment: center;
+                    Button { text: "OK"; min-width: 90px; clicked => { root.splash-dismiss(); } }
+                }
+            }
+        }
+    }
+
+    // ---- License Key ----------------------------------------------------
+    if root.show-license: DialogScrim {
+        dismiss => { root.license-cancel(); }
+        Rectangle {
+            width: 360px;
+            height: lic-col.preferred-height + 32px;
+            background: Theme.card-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            lic-col := VerticalBox {
+                alignment: start;
+                spacing: 8px;
+                padding: 16px;
+                Text { text: "License Key"; font-size: 18px; font-weight: 700; horizontal-alignment: center; }
+                Text { text: "Enter your email address and license key"; color: Theme.muted-text; horizontal-alignment: center; wrap: word-wrap; }
+                ClipField {
+                    placeholder-text: "Your email address";
+                    text <=> root.license-email;
+                    edit-op: root.edit-op;
+                    edit-serial: root.edit-serial;
+                    edited => { root.license-key-edited(); }
+                }
+                ClipField {
+                    placeholder-text: "XXXX-XXXX-XXXX-XXXX";
+                    text <=> root.license-key;
+                    edit-op: root.edit-op;
+                    edit-serial: root.edit-serial;
+                    cursor-end-serial: root.license-key-cursor-serial;
+                    edited => { root.license-key-edited(); }
+                    accepted => { if root.license-valid { root.license-save(); } }
+                }
+                Hyperlink {
+                    text: "Donate at Glowing Cat Software to get a license key.";
+                    url: "https://glowingcat.com/CompareCaracal.html";
+                    open-url(u) => { root.open-url(u); }
+                }
+                if root.license-msg != "": Text { text: root.license-msg; color: Theme.error-text; wrap: word-wrap; }
+                HorizontalBox {
+                    alignment: end;
+                    Button { text: "Cancel"; clicked => { root.license-cancel(); } }
+                    Button { text: "Save"; enabled: root.license-valid; clicked => { root.license-save(); } }
+                }
+            }
+        }
+    }
+
+    // ---- Settings -------------------------------------------------------
+    if root.show-settings: DialogScrim {
+        dismiss => { root.settings-cancel(); }
+        Rectangle {
+            width: 400px;
+            height: set-col.preferred-height + 32px;
+            background: Theme.card-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            set-col := VerticalBox {
+                alignment: start;
+                spacing: 8px;
+                padding: 16px;
+                Text { text: "Settings"; font-size: 18px; font-weight: 700; horizontal-alignment: center; }
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Text { text: "Theme"; color: Theme.text; vertical-alignment: center; }
+                    ComboBox {
+                        horizontal-stretch: 1;
+                        model: ["Light", "Dark"];
+                        current-index <=> root.settings-theme-index;
+                        // Apply live so the user sees the change immediately.
+                        selected(v) => { root.theme-changed(self.current-index); }
+                    }
+                }
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Text { text: "Font Size"; color: Theme.text; vertical-alignment: center; }
+                    ComboBox {
+                        horizontal-stretch: 1;
+                        model: ["System", "Small", "Medium", "Large"];
+                        current-index <=> root.settings-font-index;
+                        // Apply live so the user sees the change immediately.
+                        selected(v) => { root.font-size-changed(self.current-index); }
+                    }
+                }
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Text { text: "Default Compare"; color: Theme.text; vertical-alignment: center; }
+                    ComboBox {
+                        horizontal-stretch: 1;
+                        model: ["Size and time", "Content hash", "Byte by byte"];
+                        current-index <=> root.settings-mode-index;
+                    }
+                }
+                CheckBox {
+                    text: "Show hidden files";
+                    checked <=> root.settings-show-hidden;
+                }
+                CheckBox {
+                    text: "Move deleted files to the Trash";
+                    checked <=> root.settings-use-trash;
+                }
+                HorizontalBox {
+                    alignment: end;
+                    Button { text: "Cancel"; clicked => { root.settings-cancel(); } }
+                    Button { text: "Save"; clicked => { root.settings-save(); } }
+                }
+            }
+        }
+    }
+}

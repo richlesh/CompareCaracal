@@ -1,0 +1,23 @@
+[package]
+name = "comparecaracal-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Command-line frontend for CompareCaracal"
+
+[[bin]]
+name = "comparecaracal"
+path = "src/main.rs"
+
+[dependencies]
+comparecaracal-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
