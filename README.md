@@ -17,9 +17,19 @@ Platforms: Linux (x64, arm64), Windows (x64, arm64) and macOS (arm64).
 
 - **Folder compare** — recursive, side by side, with a status for every item
   (same, different, left only, right only, type differs). Differing files show
-  which side is newer. Folders collapse and expand.
+  which side is newer. Folders collapse and expand and start closed.
+  - **Two views**: Unified (one tree) or Side-by-Side (a left and a right
+    list). Both use SVG toolbar buttons with tooltips.
+  - **Choosing folders**: type or browse, drag a folder onto either side,
+    step up one folder on either or both sides, swap the sides, or reopen a
+    pair from File > Recents. Changing a path, the filter or the sides
+    refreshes automatically. File > New opens another window.
   - **Compare by** size and modified time (fast, with a timestamp tolerance for
     FAT and network shares), BLAKE3 content hash, or byte for byte.
+  - **Content checks in the background**: hash and byte-by-byte modes show the
+    size and date result at once, then check the contents of same-size files
+    with a progress bar and the current file name in the status bar. Rows
+    read "Checking…" until settled, and the red X stops the check.
   - **Hash cache**: hash comparisons remember each file's hash in a small
     database in your per-user cache folder (never inside the folders you
     compare). A hash is reused only while the file's size, modified time and,
@@ -36,7 +46,17 @@ Platforms: Linux (x64, arm64), Windows (x64, arm64) and macOS (arm64).
   - **View filter**: toolbar buttons for all, differences, left only, right
     only and identical.
   - **Streaming and cancellable**: scanning and content checks run on worker
-    threads with progress and a Cancel button.
+    threads with progress and a Cancel button (the Compare button turns into a
+    red X while comparing).
+- **File operations** — select items in either list (click, Shift-click,
+  Ctrl/Cmd-click) and use the right-click menu: Set as Base, Set Both as Base,
+  Copy to, Move to, Delete…, Rename…, Show in OS, Compare to the other side,
+  and Compare to… (pick any two items). Holding a chosen modifier key while
+  left-clicking opens the same menu (set in Settings for one-button mice).
+  Copy and move skip files the other side already has with the same size and
+  date, show progress with the current file name, and can be stopped with a
+  red X; a stopped move never removes originals. Delete goes to the Trash by
+  default. The app will not quit while an operation is running.
 - **Text diff** — double-click a file to open a side-by-side diff with
   character-level highlights inside changed lines, synchronized scrolling, and
   Previous / Next Difference. Options to ignore leading/trailing or all
@@ -52,8 +72,8 @@ Platforms: Linux (x64, arm64), Windows (x64, arm64) and macOS (arm64).
   rename and keep the modified time and permissions. Deleted items go to the
   Trash by default; folders are removed only when empty.
 - **Command line** — the same engine without the window (see below).
-- **Theming** that follows the OS accent color, with Light and Dark themes and
-  a selectable font size.
+- **Theming** that follows the OS accent color, with Light and Dark themes, a
+  selectable font size and configurable highlight colors per theme.
 
 ## Command line
 
@@ -91,6 +111,7 @@ CompareCaracal/
 │   └── src/
 │       ├── compare.rs     # folder comparison and result model
 │       ├── scan.rs        # directory walker
+│       ├── fileops.rs     # copy, move, delete and rename of selected items
 │       ├── filter.rs      # include / exclude globs, hidden files
 │       ├── hash.rs        # BLAKE3 hashing, byte comparison
 │       ├── hashcache.rs   # SQLite cache of file hashes
@@ -107,6 +128,10 @@ CompareCaracal/
 │   └── src/
 │       ├── main.rs
 │       ├── app.rs         # controller: compare, diff windows, sync, dialogs
+│       ├── selection.rs   # list selection and the right-click menu
+│       ├── filters.rs     # named filters
+│       ├── colors.rs      # highlight color settings
+│       ├── dnd.rs         # drag and drop of folders
 │       ├── menu_macos.rs  # native macOS menu bar (muda)
 │       ├── license.rs     # HMAC salt (git-ignored secret)
 │       ├── license_mgr.rs # license validation + persisted Settings
@@ -157,7 +182,8 @@ environment variable (or a placeholder, so the crate still compiles). The key
 generator script, `generate_license_key.py`, is also git-ignored and kept local.
 
 Settings (including the saved license, theme, font size, default compare mode,
-hidden-file and Trash options, and recent comparisons) persist to
+named filters, hidden-file, Trash and hash-cache options, highlight colors, and
+recent comparisons) persist to
 `~/.config/glowingcat/comparecaracal-settings.json`.
 
 ## Packaging
