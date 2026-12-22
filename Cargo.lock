@@ -2089,6 +2089,7 @@ dependencies = [
 [[package]]
 name = "glowingcat-rust-kit"
 version = "2.0.0"
+source = "git+https://github.com/richlesh/GlowingCatRustKit?tag=2.0.0#54bdc66a333583a1e77d29882e13c9014c70f454"
 dependencies = [
  "dirs",
  "hmac",
@@ -2103,6 +2104,7 @@ dependencies = [
 [[package]]
 name = "glowingcat-rust-kit-build"
 version = "2.0.0"
+source = "git+https://github.com/richlesh/GlowingCatRustKit?tag=2.0.0#54bdc66a333583a1e77d29882e13c9014c70f454"
 dependencies = [
  "slint-build",
 ]
