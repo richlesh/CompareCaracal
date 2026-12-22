@@ -3441,8 +3441,8 @@ fn apply_refresh(ctrl: &Ctrl, w: &MainWindow, r: OpRefresh) -> bool {
                     }
                 })
         };
-        for side in 0..2 {
-            c.selection.sets[side].retain(|r| exists(r, side));
+        for (side, set) in c.selection.sets.iter_mut().enumerate() {
+            set.retain(|r| exists(r, side));
         }
         if c.pick
             .as_ref()
