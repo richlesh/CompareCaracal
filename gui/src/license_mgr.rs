@@ -111,6 +111,10 @@ pub struct Settings {
     /// files. Off means the cache is neither read nor written.
     #[serde(default = "default_true")]
     pub use_hash_cache: bool,
+    /// How many file hashes the cache keeps; beyond that the least recently
+    /// used are dropped.
+    #[serde(default = "default_hash_cache_max")]
+    pub hash_cache_max: usize,
     /// Folder view: "Unified" (one tree) or "SideBySide" (left and right panels).
     #[serde(default = "default_view_mode")]
     pub view_mode: String,
@@ -157,6 +161,47 @@ fn default_view_mode() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_hash_cache_max() -> usize {
+    comparecaracal_core::hashcache::DEFAULT_MAX_ENTRIES
+}
+
+/// Smallest and largest number of hashes the Settings dialog accepts.
+pub const HASH_CACHE_MIN: usize = 1_000;
+pub const HASH_CACHE_MAX: usize = 100_000_000;
+
+/// Read the "Hashes to remember" field: digits, optionally grouped with
+/// commas, periods, spaces or underscores. Returns why it is not acceptable.
+pub fn parse_hash_cache_max(text: &str) -> Result<usize, String> {
+    let digits: String = text
+        .chars()
+        .filter(|c| !matches!(c, ',' | '.' | ' ' | '_' | '\u{a0}'))
+        .collect();
+    let range = format!(
+        "Hashes to remember must be a whole number from {} to {}.",
+        group_digits(HASH_CACHE_MIN),
+        group_digits(HASH_CACHE_MAX)
+    );
+    let n: usize = digits.parse().map_err(|_| range.clone())?;
+    if (HASH_CACHE_MIN..=HASH_CACHE_MAX).contains(&n) {
+        Ok(n)
+    } else {
+        Err(range)
+    }
+}
+
+/// 500000 -> "500,000".
+pub fn group_digits(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// The donation splash appears on every Nth press of Compare or Synchronize.

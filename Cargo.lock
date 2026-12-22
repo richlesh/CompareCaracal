@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "comparecaracal-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -979,7 +979,7 @@ dependencies = [
 
 [[package]]
 name = "comparecaracal-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "comparecaracal-gui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1032,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "comparecaracal-launch"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "objc2 0.5.3",
  "objc2-app-kit 0.2.2",

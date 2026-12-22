@@ -6,11 +6,12 @@
 use crate::compare::{DiffEntry, DiffResult, Newer, Status};
 use crate::scan::EntryKind;
 use crate::{CancelToken, Error, Result};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Side {
     Left,
     Right,
@@ -305,6 +306,10 @@ fn safe_join(root: &Path, rel: &Path) -> Result<PathBuf> {
 /// execution continues with the next action. Cancelling stops between
 /// actions (and mid-file, leaving no partial file at the destination) and
 /// returns what was done so far, with `cancelled` set.
+///
+/// Folders this creates get the modification time (and on Unix the
+/// permissions) of the matching source folder once everything inside them has
+/// been written. Folders that already existed are left as they are.
 pub fn execute_partial(
     plan: &[Action],
     left: &Path,
@@ -321,12 +326,15 @@ pub fn execute_partial(
     let mut report = Report::default();
     let mut bytes_done = 0u64;
     let root = |s: Side| if s == Side::Left { left } else { right };
+    let mut folders = NewFolders::default();
 
     for (i, a) in todo.iter().enumerate() {
         if cancel.is_cancelled() {
             report.cancelled = true;
+            folders.finish(left, right, &mut report);
             return Ok(report);
         }
+        let watched = folders.before(a, left, right);
         // Say which item is starting, before any (possibly long) work on it.
         progress(ExecProgress {
             actions_done: i,
@@ -368,6 +376,7 @@ pub fn execute_partial(
             }
             ActionKind::Skip => Ok(0),
         })();
+        folders.after(watched, left, right);
         if a.kind != ActionKind::Skip {
             report.touched.push(a.rel.clone());
         }
@@ -389,6 +398,7 @@ pub fn execute_partial(
             }
             Err(Error::Cancelled) => {
                 report.cancelled = true;
+                folders.finish(left, right, &mut report);
                 return Ok(report);
             }
             Err(e) => report.failed.push((a.rel.clone(), e.to_string())),
@@ -401,7 +411,99 @@ pub fn execute_partial(
             current: a.rel.clone(),
         });
     }
+    folders.finish(left, right, &mut report);
     Ok(report)
+}
+
+/// The folders a run creates, so they can be given their source folder's
+/// date and permissions at the end (copying files into a folder changes its
+/// modification time, so this has to wait until nothing more is written).
+#[derive(Default)]
+struct NewFolders {
+    /// Folders known to exist on a side, so each is checked only once.
+    known: HashSet<(Side, PathBuf)>,
+    /// Folders created by this run: (side they were created on, path).
+    created: Vec<(Side, PathBuf)>,
+}
+
+impl NewFolders {
+    /// The folders `a` may create that do not exist yet.
+    fn before(&mut self, a: &Action, left: &Path, right: &Path) -> Vec<(Side, PathBuf)> {
+        let (side, chain): (Side, Vec<&Path>) = match &a.kind {
+            ActionKind::MakeDir { on } => (*on, a.rel.ancestors().collect()),
+            ActionKind::Copy { from } => (from.other(), a.rel.ancestors().skip(1).collect()),
+            _ => return Vec::new(),
+        };
+        let root = if side == Side::Left { left } else { right };
+        let mut missing = Vec::new();
+        for rel in chain {
+            if rel.as_os_str().is_empty() {
+                break;
+            }
+            let key = (side, rel.to_path_buf());
+            if self.known.contains(&key) {
+                // Its parents are known too.
+                break;
+            }
+            match safe_join(root, rel) {
+                Ok(p) if p.is_dir() => {
+                    self.known.insert(key);
+                }
+                Ok(_) => missing.push(key),
+                Err(_) => break,
+            }
+        }
+        missing
+    }
+
+    /// Record which of the watched folders the action created.
+    fn after(&mut self, watched: Vec<(Side, PathBuf)>, left: &Path, right: &Path) {
+        for (side, rel) in watched {
+            let root = if side == Side::Left { left } else { right };
+            if root.join(&rel).is_dir() && self.known.insert((side, rel.clone())) {
+                self.created.push((side, rel));
+            }
+        }
+    }
+
+    /// Copy the date (and permissions) of each source folder onto the folder
+    /// created for it, deepest first. Problems are added to the report.
+    fn finish(&mut self, left: &Path, right: &Path, report: &mut Report) {
+        let mut created = std::mem::take(&mut self.created);
+        created.sort_by_key(|(_, rel)| std::cmp::Reverse(rel.components().count()));
+        for (side, rel) in created {
+            let (dst_root, src_root) = if side == Side::Left {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            let (src, dst) = (src_root.join(&rel), dst_root.join(&rel));
+            let Ok(md) = fs::metadata(&src) else {
+                continue;
+            };
+            if !md.is_dir() {
+                continue;
+            }
+            let mtime = filetime::FileTime::from_last_modification_time(&md);
+            if let Err(e) = filetime::set_file_mtime(&dst, mtime) {
+                report.failed.push((
+                    rel.clone(),
+                    format!("could not set the folder's date: {}", Error::io(&dst, e)),
+                ));
+            }
+            // Windows folders have no read-only meaning worth copying.
+            #[cfg(unix)]
+            if let Err(e) = fs::set_permissions(&dst, md.permissions()) {
+                report.failed.push((
+                    rel,
+                    format!(
+                        "could not set the folder's permissions: {}",
+                        Error::io(&dst, e)
+                    ),
+                ));
+            }
+        }
+    }
 }
 
 /// Like [`execute_partial`], but a stop is an `Err(Cancelled)`.
@@ -582,6 +684,22 @@ mod tests {
         assert!(!f.r.join("gone").exists());
         assert!(!f.r.join("extra.txt").exists());
         assert!(cmp(&f).is_identical());
+    }
+
+    #[test]
+    fn mirror_gives_new_folders_their_source_dates() {
+        let f = fx();
+        put(&f.l, "new/deep/n.txt", "N", 2000);
+        filetime::set_file_mtime(f.l.join("new/deep"), FileTime::from_unix_time(1_000_000, 0))
+            .unwrap();
+        filetime::set_file_mtime(f.l.join("new"), FileTime::from_unix_time(1_100_000, 0)).unwrap();
+        let rep = run(&f, SyncMode::Mirror { from: Side::Left });
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        let secs = |p: PathBuf| {
+            FileTime::from_last_modification_time(&fs::metadata(p).unwrap()).unix_seconds()
+        };
+        assert_eq!(secs(f.r.join("new/deep")), 1_000_000);
+        assert_eq!(secs(f.r.join("new")), 1_100_000);
     }
 
     #[test]

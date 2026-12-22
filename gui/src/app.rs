@@ -56,13 +56,22 @@ enum Msg {
     /// status line to show. `refresh` is the already-updated comparison, when
     /// the worker could compute it.
     OpDone {
+        id: u64,
         text: String,
         refresh: Option<OpRefresh>,
     },
-    /// Progress of a running copy or move: the status-bar text and how far along.
+    /// Progress of a running copy, move or delete: the status-bar text and how
+    /// far along.
     OpProgress {
+        id: u64,
         text: String,
         fraction: f32,
+    },
+    /// An incremental refresh recomputed because the comparison changed (for
+    /// example another operation finished first) while it was being made.
+    Refreshed {
+        refresh: Option<OpRefresh>,
+        attempt: u32,
     },
     /// The background content check started another pair of files.
     DeepProgress {
@@ -88,6 +97,22 @@ enum Msg {
 struct OpRefresh {
     base: Arc<DiffResult>,
     refreshed: Refreshed,
+    /// What the operation changed, to redo the refresh on a newer result.
+    touched: Vec<PathBuf>,
+    copied: Vec<PathBuf>,
+}
+
+/// A copy, move or delete running on a worker thread.
+struct RunningOp {
+    id: u64,
+    kind: OpKind,
+    /// The side a copy or move goes to ("left" or "right").
+    dest: String,
+    cancel: CancelToken,
+    /// The selected items, and the sides (0 left, 1 right) the operation
+    /// reads or changes. Used to refuse an overlapping operation.
+    rels: Vec<PathBuf>,
+    sides: [bool; 2],
 }
 
 /// What the running background operation is doing.
@@ -114,8 +139,11 @@ enum Pending {
     },
     /// Compare, after the "content comparisons take longer" notice.
     Compare,
-    /// Stop the running copy or move, after the warning about a partial result.
-    StopTransfer,
+    /// Stop a running copy, move or delete (by id), after the warning about a
+    /// partial result.
+    StopTransfer {
+        id: u64,
+    },
 }
 
 struct Controller {
@@ -131,13 +159,11 @@ struct Controller {
     pending: Option<Pending>,
     /// Item being renamed (list, relative path).
     rename_target: Option<(usize, PathBuf)>,
-    /// A copy, move or delete is running on a worker thread.
-    op_running: bool,
-    /// Stops the running copy or move.
-    op_cancel: Option<CancelToken>,
-    /// What is running, and the side a copy or move goes to.
-    op_kind: OpKind,
-    op_dest: String,
+    /// Copies, moves and deletes running on worker threads, oldest first.
+    ops: Vec<RunningOp>,
+    next_op_id: u64,
+    /// The status-bar rows for `ops`.
+    ops_model: Rc<VecModel<OpRow>>,
     /// Content check (hash or byte by byte) running in the background after
     /// the quick size and date comparison.
     deep_cancel: Option<CancelToken>,
@@ -334,7 +360,7 @@ fn drain_messages(ctrl: &Ctrl, w: &MainWindow, rx: &Receiver<Msg>) {
     let mut last_progress = None;
     let mut last_sync_progress = None;
     let mut last_deep: Option<(usize, String)> = None;
-    let mut last_op: Option<(String, f32)> = None;
+    let mut last_op: HashMap<u64, (String, f32)> = HashMap::new();
     let mut deep_results: Vec<(usize, Result<bool, String>)> = Vec::new();
     while let Ok(msg) = rx.try_recv() {
         let gen_now = ctrl.borrow().deep_gen;
@@ -343,11 +369,14 @@ fn drain_messages(ctrl: &Ctrl, w: &MainWindow, rx: &Receiver<Msg>) {
             Msg::SyncProgress(p) => last_sync_progress = Some(p),
             Msg::CompareDone(r) => on_compare_done(ctrl, w, r),
             Msg::SyncDone(r) => on_sync_done(ctrl, w, r),
-            Msg::OpDone { text, refresh } => {
-                last_op = None;
-                on_op_done(ctrl, w, text, refresh);
+            Msg::OpDone { id, text, refresh } => {
+                last_op.remove(&id);
+                on_op_done(ctrl, w, id, text, refresh);
             }
-            Msg::OpProgress { text, fraction } => last_op = Some((text, fraction)),
+            Msg::OpProgress { id, text, fraction } => {
+                last_op.insert(id, (text, fraction));
+            }
+            Msg::Refreshed { refresh, attempt } => on_refreshed(ctrl, w, refresh, attempt),
             Msg::DeepProgress {
                 gen,
                 started,
@@ -369,11 +398,8 @@ fn drain_messages(ctrl: &Ctrl, w: &MainWindow, rx: &Receiver<Msg>) {
         }
     }
     apply_deep_results(ctrl, w, deep_results);
-    if let Some((text, fraction)) = last_op {
-        if w.get_op_running() {
-            w.set_op_text(SharedString::from(text));
-            w.set_op_fraction(fraction);
-        }
+    for (id, (text, fraction)) in last_op {
+        set_op_row(ctrl, id, Some(text), fraction);
     }
     if let Some((started, current)) = last_deep {
         if w.get_deep_running() {
@@ -417,7 +443,7 @@ fn open_hash_cache(settings: &Settings) -> Option<Arc<SqliteHashCache>> {
         return None;
     }
     let path = crate::license_mgr::hash_cache_path()?;
-    SqliteHashCache::open(&path, DEFAULT_MAX_ENTRIES)
+    SqliteHashCache::open(&path, settings.hash_cache_max)
         .ok()
         .map(Arc::new)
 }
@@ -431,10 +457,9 @@ fn new_controller(settings: Settings, tx: Sender<Msg>) -> Ctrl {
         pick: None,
         pending: None,
         rename_target: None,
-        op_running: false,
-        op_cancel: None,
-        op_kind: OpKind::Copy,
-        op_dest: String::new(),
+        ops: Vec::new(),
+        next_op_id: 1,
+        ops_model: Rc::new(VecModel::default()),
         keep_open_once: false,
         deep_cancel: None,
         deep_gen: 0,
@@ -472,6 +497,7 @@ fn new_controller(settings: Settings, tx: Sender<Msg>) -> Ctrl {
 
 /// Register every UI callback against the controller.
 fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
+    window.set_ops(ModelRc::from(ctrl.borrow().ops_model.clone()));
     {
         let h = window.as_weak();
         window.on_new_window(move || {
@@ -629,9 +655,9 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
 
     {
         let (ctrl, h) = (ctrl.clone(), window.as_weak());
-        window.on_op_stop(move || {
+        window.on_op_stop(move |id| {
             if let Some(w) = h.upgrade() {
-                ask_stop_transfer(&ctrl, &w);
+                ask_stop_transfer(&ctrl, &w, id as u64);
             }
         });
     }
@@ -1715,6 +1741,10 @@ fn finish_deep(ctrl: &Ctrl, w: &MainWindow, cancelled: bool) {
             _ => None,
         }
     };
+    if reused.is_some() {
+        // New hashes were stored; keep the cache within its configured size.
+        prune_hash_cache(ctrl);
+    }
     let mut text = if cancelled {
         "Content check stopped. Files not yet checked show their size and date result.".to_string()
     } else {
@@ -2596,12 +2626,15 @@ fn on_row_context(ctrl: &Ctrl, w: &MainWindow, row: i32, side: i32) {
         .iter()
         .map(|m| if m.separator { 9.0 } else { 28.0 })
         .sum();
+    // No copy, move, delete or rename while a comparison is scanning.
+    let scanning = w.get_busy();
     let items: Vec<CtxItem> = specs
         .into_iter()
         .map(|m| CtxItem {
             id: SharedString::from(m.id),
             text: SharedString::from(m.label),
-            enabled: m.enabled,
+            enabled: m.enabled
+                && !(scanning && matches!(m.id, "copy" | "move" | "delete" | "rename")),
             separator: m.separator,
         })
         .collect();
@@ -2631,6 +2664,20 @@ fn on_ctx_action(ctrl: &Ctrl, w: &MainWindow, id: &str) {
         return;
     };
     let first = rels[0].clone();
+    // Say why before any confirmation, not after it.
+    if matches!(id, "copy" | "move" | "delete" | "rename") {
+        let sides = if matches!(id, "copy" | "move") {
+            [true, true]
+        } else {
+            let mut s = [false; 2];
+            s[side] = true;
+            s
+        };
+        if let Some(why) = op_blocked(ctrl, w, &rels, sides) {
+            w.set_status(SharedString::from(why));
+            return;
+        }
+    }
     match id {
         "base" | "base-both" => {
             let (left, right) = base_paths(
@@ -2999,19 +3046,14 @@ fn delete_message(rep: &fileops::RemoveReport, trash: bool) -> String {
 }
 
 /// The red X was pressed: warn about the partial result, then stop.
-fn ask_stop_transfer(ctrl: &Ctrl, w: &MainWindow) {
-    let (running, kind, dest, trash) = {
+fn ask_stop_transfer(ctrl: &Ctrl, w: &MainWindow, id: u64) {
+    let (kind, dest, trash) = {
         let c = ctrl.borrow();
-        (
-            c.op_running && c.op_cancel.is_some(),
-            c.op_kind,
-            c.op_dest.clone(),
-            c.settings.use_trash,
-        )
+        let Some(op) = c.ops.iter().find(|o| o.id == id) else {
+            return;
+        };
+        (op.kind, op.dest.clone(), c.settings.use_trash)
     };
-    if !running {
-        return;
-    }
     let (title, message) = match kind {
         OpKind::Move => (
             "Stop moving?".to_string(),
@@ -3042,7 +3084,14 @@ fn ask_stop_transfer(ctrl: &Ctrl, w: &MainWindow) {
             },
         ),
     };
-    ask_confirm(ctrl, w, &title, &message, "Stop", Pending::StopTransfer);
+    ask_confirm(
+        ctrl,
+        w,
+        &title,
+        &message,
+        "Stop",
+        Pending::StopTransfer { id },
+    );
     w.set_confirm_cancel(SharedString::from("Keep going"));
 }
 
@@ -3094,7 +3143,7 @@ fn transfer_fraction(p: &ExecProgress) -> f32 {
 
 /// A progress callback for a worker thread that sends the status-bar text to
 /// the window, at most every 60 ms so a big file does not flood it.
-fn progress_reporter(tx: Sender<Msg>, verb: &'static str) -> impl Fn(ExecProgress) + Sync {
+fn progress_reporter(tx: Sender<Msg>, id: u64, verb: &'static str) -> impl Fn(ExecProgress) + Sync {
     let started = std::time::Instant::now();
     let last_sent = std::sync::atomic::AtomicU64::new(u64::MAX);
     move |p: ExecProgress| {
@@ -3104,6 +3153,7 @@ fn progress_reporter(tx: Sender<Msg>, verb: &'static str) -> impl Fn(ExecProgres
         if prev == u64::MAX || now.saturating_sub(prev) >= 60 || finished {
             last_sent.store(now, std::sync::atomic::Ordering::Relaxed);
             let _ = tx.send(Msg::OpProgress {
+                id,
                 text: transfer_text(verb, &p),
                 fraction: transfer_fraction(&p),
             });
@@ -3113,43 +3163,107 @@ fn progress_reporter(tx: Sender<Msg>, verb: &'static str) -> impl Fn(ExecProgres
 
 /// Start the background operation's bookkeeping: the status-bar bar, the
 /// token the red X uses, and what is running.
-fn begin_op(ctrl: &Ctrl, w: &MainWindow, kind: OpKind, dest: String) -> (CancelToken, Sender<Msg>) {
+fn begin_op(
+    ctrl: &Ctrl,
+    kind: OpKind,
+    dest: String,
+    rels: &[PathBuf],
+    sides: [bool; 2],
+) -> (u64, CancelToken, Sender<Msg>) {
     let cancel = CancelToken::new();
-    let tx = {
+    let (id, tx, model) = {
         let mut c = ctrl.borrow_mut();
-        c.op_running = true;
-        c.op_cancel = Some(cancel.clone());
-        c.op_kind = kind;
-        c.op_dest = dest;
-        c.tx.clone()
+        let id = c.next_op_id;
+        c.next_op_id += 1;
+        c.ops.push(RunningOp {
+            id,
+            kind,
+            dest,
+            cancel: cancel.clone(),
+            rels: rels.to_vec(),
+            sides,
+        });
+        (id, c.tx.clone(), c.ops_model.clone())
     };
     let verb = match kind {
         OpKind::Copy => "Copying",
         OpKind::Move => "Moving",
         OpKind::Delete => "Deleting",
     };
-    w.set_op_text(SharedString::from(format!("{verb}…")));
-    w.set_op_fraction(0.0);
-    w.set_op_running(true);
-    (cancel, tx)
+    model.push(OpRow {
+        id: id as i32,
+        text: SharedString::from(format!("{verb}…")),
+        fraction: 0.0,
+    });
+    (id, cancel, tx)
+}
+
+/// Update an operation's status-bar row. `None` text keeps the current text.
+fn set_op_row(ctrl: &Ctrl, id: u64, text: Option<String>, fraction: f32) {
+    let model = ctrl.borrow().ops_model.clone();
+    let Some(row) =
+        (0..model.row_count()).find(|&i| model.row_data(i).is_some_and(|r| r.id as u64 == id))
+    else {
+        // Late progress from an operation that already ended.
+        return;
+    };
+    let mut r = model.row_data(row).unwrap();
+    if let Some(t) = text {
+        r.text = SharedString::from(t);
+    }
+    r.fraction = fraction;
+    model.set_row_data(row, r);
+}
+
+/// Whether two sets of selected items overlap: the same item, or one inside
+/// the other.
+fn items_overlap(a: &[PathBuf], b: &[PathBuf]) -> bool {
+    a.iter()
+        .any(|x| b.iter().any(|y| x.starts_with(y) || y.starts_with(x)))
+}
+
+/// Why a new copy, move, delete or rename of `rels` on `sides` cannot start
+/// now: a comparison is scanning, or a running operation works on the same
+/// items. `None` when it may start.
+fn op_blocked(ctrl: &Ctrl, w: &MainWindow, rels: &[PathBuf], sides: [bool; 2]) -> Option<String> {
+    if w.get_busy() {
+        return Some(
+            "Wait for the comparison to finish before copying, moving, deleting or renaming."
+                .to_string(),
+        );
+    }
+    let c = ctrl.borrow();
+    let clash = c
+        .ops
+        .iter()
+        .find(|o| (0..2).any(|s| o.sides[s] && sides[s]) && items_overlap(&o.rels, rels))?;
+    let what = match clash.kind {
+        OpKind::Copy => "copy",
+        OpKind::Move => "move",
+        OpKind::Delete => "delete",
+    };
+    Some(format!(
+        "Those items are part of the {what} that is still running. Wait for it to finish."
+    ))
 }
 
 fn run_transfer(ctrl: &Ctrl, w: &MainWindow, side: usize, rels: Vec<PathBuf>, is_move: bool) {
     let Some((result, _)) = snapshot(ctrl) else {
         return;
     };
-    if ctrl.borrow().op_running {
-        w.set_status(SharedString::from("Another operation is still running."));
+    // A copy reads one side and writes the other.
+    if let Some(why) = op_blocked(ctrl, w, &rels, [true, true]) {
+        w.set_status(SharedString::from(why));
         return;
     }
     let kind = if is_move { OpKind::Move } else { OpKind::Copy };
     let dest = side_title(1 - side).to_lowercase();
-    let (cancel, tx) = begin_op(ctrl, w, kind, dest.clone());
+    let (id, cancel, tx) = begin_op(ctrl, kind, dest.clone(), &rels, [true, true]);
     let verb = if is_move { "Moving" } else { "Copying" };
     let (left, right) = (result.left_root.clone(), result.right_root.clone());
     let opts = refresh_options(ctrl, w);
     std::thread::spawn(move || {
-        let report = progress_reporter(tx.clone(), verb);
+        let report = progress_reporter(tx.clone(), id, verb);
         let res = if is_move {
             fileops::move_items(&left, &right, core_side(side), &rels, &cancel, &report)
         } else {
@@ -3165,7 +3279,7 @@ fn run_transfer(ctrl: &Ctrl, w: &MainWindow, side: usize, rels: Vec<PathBuf>, is
                 None,
             ),
         };
-        let _ = tx.send(Msg::OpDone { text, refresh });
+        let _ = tx.send(Msg::OpDone { id, text, refresh });
     });
 }
 
@@ -3173,8 +3287,10 @@ fn run_delete(ctrl: &Ctrl, w: &MainWindow, side: usize, rels: Vec<PathBuf>) {
     let Some((result, _)) = snapshot(ctrl) else {
         return;
     };
-    if ctrl.borrow().op_running {
-        w.set_status(SharedString::from("Another operation is still running."));
+    let mut sides = [false; 2];
+    sides[side] = true;
+    if let Some(why) = op_blocked(ctrl, w, &rels, sides) {
+        w.set_status(SharedString::from(why));
         return;
     }
     let trash = ctrl.borrow().settings.use_trash;
@@ -3183,14 +3299,15 @@ fn run_delete(ctrl: &Ctrl, w: &MainWindow, side: usize, rels: Vec<PathBuf>) {
     } else {
         DeleteMode::Permanent
     };
-    let (cancel, tx) = begin_op(ctrl, w, OpKind::Delete, String::new());
+    let (id, cancel, tx) = begin_op(ctrl, OpKind::Delete, String::new(), &rels, sides);
     let root = root_of(&result, side).to_path_buf();
     let opts = refresh_options(ctrl, w);
     std::thread::spawn(move || {
-        let report = progress_reporter(tx.clone(), "Deleting");
+        let report = progress_reporter(tx.clone(), id, "Deleting");
         let rep = fileops::remove_items_with(&root, &rels, mode, &cancel, &report);
         let refresh = refresh_after(&result, &opts, &rep.touched, &[]);
         let _ = tx.send(Msg::OpDone {
+            id,
             text: delete_message(&rep, trash),
             refresh,
         });
@@ -3200,7 +3317,7 @@ fn run_delete(ctrl: &Ctrl, w: &MainWindow, side: usize, rels: Vec<PathBuf>) {
 /// A copy, move, delete or synchronization is running, so the app must not
 /// quit: files would be left half done.
 fn work_in_progress(ctrl: &Ctrl, w: &MainWindow) -> Option<&'static str> {
-    if ctrl.borrow().op_running {
+    if !ctrl.borrow().ops.is_empty() {
         Some("a copy, move or delete")
     } else if w.get_sync_running() {
         Some("a synchronization")
@@ -3265,6 +3382,8 @@ fn refresh_after(
     Some(OpRefresh {
         base: base.clone(),
         refreshed,
+        touched: touched.to_vec(),
+        copied: copied.to_vec(),
     })
 }
 
@@ -3305,35 +3424,107 @@ fn apply_refresh(ctrl: &Ctrl, w: &MainWindow, r: OpRefresh) -> bool {
     };
     w.set_summary(SharedString::from(summary_text(&result)));
     {
+        // Other operations may still be running, and the user may be choosing
+        // items for the next one: keep the selection, minus what is gone.
         let mut c = ctrl.borrow_mut();
+        let exists = |rel: &PathBuf, side: usize| {
+            result
+                .entries
+                .binary_search_by(|e| e.rel.cmp(rel))
+                .ok()
+                .map(|i| &result.entries[i])
+                .is_some_and(|e| {
+                    if side == 0 {
+                        e.left.is_some()
+                    } else {
+                        e.right.is_some()
+                    }
+                })
+        };
+        for side in 0..2 {
+            c.selection.sets[side].retain(|r| exists(r, side));
+        }
+        if c.pick
+            .as_ref()
+            .is_some_and(|(side, rel)| !exists(rel, *side))
+        {
+            c.pick = None;
+        }
         c.result = Some(Arc::new(result));
-        c.selection.clear();
-        c.pick = None;
     }
-    w.set_selected_row(-1);
     start_deep_jobs(ctrl, w, mode, jobs);
     rebuild_rows(ctrl, w);
+    refresh_selection_flags(ctrl);
     true
 }
 
-fn on_op_done(ctrl: &Ctrl, w: &MainWindow, msg: String, refresh: Option<OpRefresh>) {
+fn on_op_done(ctrl: &Ctrl, w: &MainWindow, id: u64, msg: String, refresh: Option<OpRefresh>) {
     {
         let mut c = ctrl.borrow_mut();
-        c.op_running = false;
-        c.op_cancel = None;
+        c.ops.retain(|o| o.id != id);
+        let model = c.ops_model.clone();
+        if let Some(row) =
+            (0..model.row_count()).find(|&i| model.row_data(i).is_some_and(|r| r.id as u64 == id))
+        {
+            model.remove(row);
+        }
         // The operation ended while the "stop?" question was still open.
-        if matches!(c.pending, Some(Pending::StopTransfer)) {
+        if matches!(c.pending, Some(Pending::StopTransfer { id: p }) if p == id) {
             c.pending = None;
             w.set_show_confirm(false);
         }
     }
-    w.set_op_running(false);
-    // Prefer the incremental update; rescan everything only if it is not usable.
-    if !refresh.is_some_and(|r| apply_refresh(ctrl, w, r)) {
-        refresh_compare(ctrl, w, false);
-    }
+    apply_or_redo_refresh(ctrl, w, refresh, 0);
     // The refresh clears the status line; show the outcome after it.
     w.set_status(SharedString::from(msg));
+}
+
+/// How many times an incremental refresh is redone on a newer result before
+/// giving up and rescanning.
+const REFRESH_ATTEMPTS: u32 = 3;
+
+/// Show an incremental refresh. When the comparison changed while it was being
+/// made (another operation finished first), redo it on a worker for the newer
+/// result; rescan only if that keeps failing or nothing better is possible.
+fn apply_or_redo_refresh(ctrl: &Ctrl, w: &MainWindow, refresh: Option<OpRefresh>, attempt: u32) {
+    let Some(r) = refresh else {
+        refresh_compare(ctrl, w, false);
+        return;
+    };
+    let current = ctrl.borrow().result.clone();
+    let redo = current.filter(|cur| {
+        !Arc::ptr_eq(cur, &r.base)
+            && same_roots(cur, &r.base)
+            && !w.get_busy()
+            && attempt < REFRESH_ATTEMPTS
+    });
+    if let Some(cur) = redo {
+        let (touched, copied) = (r.touched, r.copied);
+        drop(r.base);
+        let opts = refresh_options(ctrl, w);
+        let tx = ctrl.borrow().tx.clone();
+        std::thread::spawn(move || {
+            let refresh = refresh_after(&cur, &opts, &touched, &copied);
+            let _ = tx.send(Msg::Refreshed {
+                refresh,
+                attempt: attempt + 1,
+            });
+        });
+        return;
+    }
+    if !apply_refresh(ctrl, w, r) {
+        refresh_compare(ctrl, w, false);
+    }
+}
+
+/// A redone incremental refresh arrived.
+fn on_refreshed(ctrl: &Ctrl, w: &MainWindow, refresh: Option<OpRefresh>, attempt: u32) {
+    // Keep whatever the status line says about the operation that finished.
+    let status = w.get_status();
+    apply_or_redo_refresh(ctrl, w, refresh, attempt);
+    if w.get_status().is_empty() {
+        w.set_status(status);
+    }
 }
 
 fn confirm_yes(ctrl: &Ctrl, w: &MainWindow) {
@@ -3344,12 +3535,22 @@ fn confirm_yes(ctrl: &Ctrl, w: &MainWindow) {
         Some(Pending::Copy { side, rels }) => run_transfer(ctrl, w, side, rels, false),
         Some(Pending::Move { side, rels }) => run_transfer(ctrl, w, side, rels, true),
         Some(Pending::Delete { side, rels }) => run_delete(ctrl, w, side, rels),
-        Some(Pending::StopTransfer) => {
+        Some(Pending::StopTransfer { id }) => {
             // The worker notices at its next step and reports back.
-            if let Some(t) = &ctrl.borrow().op_cancel {
-                t.cancel();
-            }
-            w.set_op_text(SharedString::from("Stopping…"));
+            let fraction = {
+                let c = ctrl.borrow();
+                let Some(op) = c.ops.iter().find(|o| o.id == id) else {
+                    return;
+                };
+                op.cancel.cancel();
+                let model = c.ops_model.clone();
+                (0..model.row_count())
+                    .filter_map(|i| model.row_data(i))
+                    .find(|r| r.id as u64 == id)
+                    .map(|r| r.fraction)
+                    .unwrap_or(0.0)
+            };
+            set_op_row(ctrl, id, Some("Stopping…".to_string()), fraction);
         }
         Some(Pending::Compare) => {
             if w.get_confirm_skip() {
@@ -3370,6 +3571,12 @@ fn rename_ok(ctrl: &Ctrl, w: &MainWindow) {
     let Some((result, _)) = snapshot(ctrl) else {
         return;
     };
+    let mut sides = [false; 2];
+    sides[side] = true;
+    if let Some(why) = op_blocked(ctrl, w, std::slice::from_ref(&rel), sides) {
+        w.set_rename_error(SharedString::from(why));
+        return;
+    }
     match fileops::rename_item(root_of(&result, side), &rel, w.get_rename_text().as_str()) {
         Ok(new_rel) => {
             {
@@ -3506,6 +3713,12 @@ fn sync_mode_for(index: i32) -> SyncMode {
 fn open_sync_dialog(ctrl: &Ctrl, w: &MainWindow) {
     if ctrl.borrow().result.is_none() || w.get_busy() {
         w.set_status(SharedString::from("Compare two folders first."));
+        return;
+    }
+    if !ctrl.borrow().ops.is_empty() {
+        w.set_status(SharedString::from(
+            "Wait for the running copy, move or delete to finish before synchronizing.",
+        ));
         return;
     }
     w.set_sync_progress(SharedString::new());
@@ -3853,10 +4066,26 @@ fn open_settings_dialog(ctrl: &Ctrl, w: &MainWindow) {
         w.set_settings_use_trash(c.settings.use_trash);
         w.set_settings_slow_warning(!c.settings.skip_slow_warning);
         w.set_settings_use_hash_cache(c.settings.use_hash_cache);
+        w.set_settings_cache_max(SharedString::from(crate::license_mgr::group_digits(
+            c.settings.hash_cache_max,
+        )));
+        w.set_settings_error(SharedString::new());
         w.set_settings_context_index(c.settings.context_modifier_index());
     }
     update_cache_info(ctrl, w);
     w.set_show_settings(true);
+}
+
+/// Bring the hash cache down to the configured size, on a worker thread (a
+/// large delete can take a moment). Nothing happens if it is already within it.
+fn prune_hash_cache(ctrl: &Ctrl) {
+    let (cache, max) = {
+        let c = ctrl.borrow();
+        (c.hash_cache.clone(), c.settings.hash_cache_max)
+    };
+    if let Some(cache) = cache {
+        std::thread::spawn(move || cache.prune(max));
+    }
 }
 
 /// Say how much the hash cache holds, for the Settings dialog.
@@ -3890,6 +4119,16 @@ fn clear_hash_cache(ctrl: &Ctrl, w: &MainWindow) {
 }
 
 fn settings_save(ctrl: &Ctrl, w: &MainWindow) {
+    // Check what was typed before changing anything; the dialog stays open.
+    let cache_max = match crate::license_mgr::parse_hash_cache_max(&w.get_settings_cache_max()) {
+        Ok(n) => n,
+        Err(e) => {
+            w.set_settings_error(SharedString::from(e));
+            return;
+        }
+    };
+    w.set_settings_error(SharedString::new());
+    let cap_lowered = cache_max < ctrl.borrow().settings.hash_cache_max;
     let dark = w.get_settings_theme_index() != 0;
     let font_idx = w.get_settings_font_index();
     let result = {
@@ -3900,6 +4139,7 @@ fn settings_save(ctrl: &Ctrl, w: &MainWindow) {
         c.settings.use_trash = w.get_settings_use_trash();
         c.settings.skip_slow_warning = !w.get_settings_slow_warning();
         c.settings.use_hash_cache = w.get_settings_use_hash_cache();
+        c.settings.hash_cache_max = cache_max;
         c.hash_cache = match (&c.hash_cache, c.settings.use_hash_cache) {
             (_, false) => None,
             (Some(open), true) => Some(open.clone()),
@@ -3911,6 +4151,9 @@ fn settings_save(ctrl: &Ctrl, w: &MainWindow) {
         c.settings.highlight_dark = c.colors[1].clone();
         c.settings.save()
     };
+    if cap_lowered {
+        prune_hash_cache(ctrl);
+    }
     apply_font_index(w, font_idx);
     sync_font_to_diff_windows(ctrl, w);
     w.set_context_modifier(w.get_settings_context_index());
@@ -4472,7 +4715,7 @@ mod ui_tests {
             std::thread::sleep(Duration::from_millis(30));
             drain_messages(&h.ctrl, &h.w, &h.rx);
             let idle = |h: &Harness| {
-                !h.w.get_busy() && !h.w.get_deep_running() && !h.ctrl.borrow().op_running
+                !h.w.get_busy() && !h.w.get_deep_running() && h.ctrl.borrow().ops.is_empty()
             };
             if idle(h) && h.rx.try_recv().is_err() {
                 // One more pass in case a refresh was just queued.
@@ -5332,10 +5575,64 @@ mod ui_tests {
         static LAST_REFRESH: RefCell<Option<OpRefresh>> = const { RefCell::new(None) };
     }
 
+    thread_local! {
+        /// The id of the operation the last `collect_until_done` saw finish.
+        static LAST_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
     /// Hand the finished operation to the controller as the event loop would.
     fn finish(h: &Harness, text: String) {
         let refresh = LAST_REFRESH.with(|r| r.borrow_mut().take());
-        on_op_done(&h.ctrl, &h.w, text, refresh);
+        on_op_done(&h.ctrl, &h.w, LAST_ID.with(|i| i.get()), text, refresh);
+    }
+
+    /// The status-bar rows of the running operations.
+    fn op_rows(h: &Harness) -> Vec<OpRow> {
+        h.w.get_ops().iter().collect()
+    }
+
+    fn op_text(h: &Harness) -> String {
+        op_rows(h)
+            .first()
+            .expect("no operation row")
+            .text
+            .to_string()
+    }
+
+    fn op_fraction(h: &Harness) -> f32 {
+        op_rows(h).first().expect("no operation row").fraction
+    }
+
+    /// Press the red X of the oldest running operation.
+    fn stop_first(h: &Harness) {
+        let id = op_rows(h).first().map(|r| r.id).unwrap_or(-1);
+        h.w.invoke_op_stop(id);
+    }
+
+    fn op_cancelled(h: &Harness) -> bool {
+        h.ctrl.borrow().ops[0].cancel.is_cancelled()
+    }
+
+    /// Show a made-up operation row (for layout tests).
+    fn show_op(h: &Harness, text: &str, fraction: f32) {
+        let model = h.ctrl.borrow().ops_model.clone();
+        let row = OpRow {
+            id: 1,
+            text: text.into(),
+            fraction,
+        };
+        if model.row_count() == 0 {
+            model.push(row);
+        } else {
+            model.set_row_data(0, row);
+        }
+    }
+
+    fn hide_ops(h: &Harness) {
+        let model = h.ctrl.borrow().ops_model.clone();
+        while model.row_count() > 0 {
+            model.remove(0);
+        }
     }
 
     /// Collect what the worker thread reports until the operation ends.
@@ -5348,9 +5645,10 @@ mod ui_tests {
                 .recv_timeout(Duration::from_secs(5))
                 .expect("operation never finished")
             {
-                Msg::OpProgress { text, fraction } => progress.push((text, fraction)),
-                Msg::OpDone { text, refresh } => {
+                Msg::OpProgress { text, fraction, .. } => progress.push((text, fraction)),
+                Msg::OpDone { id, text, refresh } => {
                     LAST_REFRESH.with(|r| *r.borrow_mut() = refresh);
+                    LAST_ID.with(|i| i.set(id));
                     return (progress, text);
                 }
                 _ => {}
@@ -5368,7 +5666,7 @@ mod ui_tests {
         h.w.invoke_ctx_action("copy".into());
         // Right away: the bar is up.
         assert!(h.w.get_op_running());
-        assert!(h.w.get_op_text().starts_with("Copying"));
+        assert!(op_text(&h).starts_with("Copying"));
         let (progress, done) = collect_until_done(&h);
         assert!(!progress.is_empty(), "no progress was reported");
         assert!(
@@ -5402,7 +5700,7 @@ mod ui_tests {
         let h = harness();
         select(&h, "a.txt", 0);
         h.w.invoke_ctx_action("move".into());
-        assert!(h.w.get_op_text().starts_with("Moving"));
+        assert!(op_text(&h).starts_with("Moving"));
         let (progress, done) = collect_until_done(&h);
         assert!(
             progress.iter().all(|(t, _)| t.starts_with("Moving ")),
@@ -5417,30 +5715,27 @@ mod ui_tests {
     #[test]
     fn the_pump_puts_progress_into_the_status_bar() {
         let h = harness();
-        h.w.set_op_running(true);
-        h.ctrl
-            .borrow()
-            .tx
-            .send(Msg::OpProgress {
-                text: "Copying 2 of 9: x/y.txt".into(),
-                fraction: 0.4,
-            })
-            .unwrap();
+        let (id, _cancel, tx) = begin_op(&h.ctrl, OpKind::Copy, "right".into(), &[], [true, true]);
+        tx.send(Msg::OpProgress {
+            id,
+            text: "Copying 2 of 9: x/y.txt".into(),
+            fraction: 0.4,
+        })
+        .unwrap();
         drain_messages(&h.ctrl, &h.w, &h.rx);
-        assert_eq!(h.w.get_op_text(), "Copying 2 of 9: x/y.txt");
-        assert_eq!(h.w.get_op_fraction(), 0.4);
+        assert_eq!(op_text(&h), "Copying 2 of 9: x/y.txt");
+        assert_eq!(op_fraction(&h), 0.4);
         // Late progress after the operation ended is ignored.
-        h.w.set_op_running(false);
-        h.ctrl
-            .borrow()
-            .tx
-            .send(Msg::OpProgress {
-                text: "stale".into(),
-                fraction: 0.9,
-            })
-            .unwrap();
+        on_op_done(&h.ctrl, &h.w, id, "Copied.".into(), None);
+        tx.send(Msg::OpProgress {
+            id,
+            text: "stale".into(),
+            fraction: 0.9,
+        })
+        .unwrap();
         drain_messages(&h.ctrl, &h.w, &h.rx);
-        assert_eq!(h.w.get_op_text(), "Copying 2 of 9: x/y.txt");
+        assert!(op_rows(&h).is_empty());
+        settle(&h);
     }
 
     #[test]
@@ -5452,18 +5747,18 @@ mod ui_tests {
         h.w.invoke_ctx_action("copy".into());
         assert!(h.w.get_op_running());
         // The warning explains the partial result; "Keep going" changes nothing.
-        h.w.invoke_op_stop();
+        stop_first(&h);
         assert!(h.w.get_show_confirm());
         assert_eq!(h.w.get_confirm_title(), "Stop copying?");
         assert!(h.w.get_confirm_message().contains("incomplete"));
         assert_eq!(h.w.get_confirm_cancel(), "Keep going");
         assert_eq!(h.w.get_confirm_ok(), "Stop");
         h.w.invoke_confirm_no();
-        assert!(!h.ctrl.borrow().op_cancel.as_ref().unwrap().is_cancelled());
+        assert!(!op_cancelled(&h));
         // Confirming stops it.
-        h.w.invoke_op_stop();
+        stop_first(&h);
         h.w.invoke_confirm_yes();
-        assert!(h.ctrl.borrow().op_cancel.as_ref().unwrap().is_cancelled());
+        assert!(op_cancelled(&h));
         let (_, done) = collect_until_done(&h);
         assert!(
             done.contains("stopped") || done.starts_with("Copied"),
@@ -5471,7 +5766,7 @@ mod ui_tests {
         );
         finish(&h, done);
         assert!(!h.w.get_op_running());
-        assert!(h.ctrl.borrow().op_cancel.is_none());
+        assert!(h.ctrl.borrow().ops.is_empty());
         settle(&h);
     }
 
@@ -5480,7 +5775,7 @@ mod ui_tests {
         let h = harness();
         select(&h, "a.txt", 0);
         h.w.invoke_ctx_action("move".into());
-        h.w.invoke_op_stop();
+        stop_first(&h);
         assert_eq!(h.w.get_confirm_title(), "Stop moving?");
         assert!(h
             .w
@@ -5497,7 +5792,7 @@ mod ui_tests {
         let h = harness();
         select(&h, "a.txt", 0);
         h.w.invoke_ctx_action("copy".into());
-        h.w.invoke_op_stop();
+        stop_first(&h);
         assert!(h.w.get_show_confirm());
         let (_, done) = collect_until_done(&h);
         finish(&h, done);
@@ -5509,7 +5804,7 @@ mod ui_tests {
     #[test]
     fn the_red_x_does_nothing_when_nothing_is_running() {
         let h = harness();
-        h.w.invoke_op_stop();
+        h.w.invoke_op_stop(42);
         assert!(!h.w.get_show_confirm());
     }
 
@@ -5591,7 +5886,7 @@ mod ui_tests {
         assert!(h.w.get_show_confirm());
         h.w.invoke_confirm_yes();
         assert!(h.w.get_op_running(), "delete uses the same progress bar");
-        assert!(h.w.get_op_text().starts_with("Deleting"));
+        assert!(op_text(&h).starts_with("Deleting"));
         let (progress, done) = collect_until_done(&h);
         assert!(!progress.is_empty(), "no progress was reported");
         assert!(
@@ -5619,12 +5914,12 @@ mod ui_tests {
         h.w.invoke_ctx_action("delete".into());
         h.w.invoke_confirm_yes();
         assert!(h.w.get_op_running());
-        h.w.invoke_op_stop();
+        stop_first(&h);
         assert_eq!(h.w.get_confirm_title(), "Stop deleting?");
         assert!(h.w.get_confirm_message().contains("cannot be restored"));
         assert_eq!(h.w.get_confirm_cancel(), "Keep going");
         h.w.invoke_confirm_yes();
-        assert!(h.ctrl.borrow().op_cancel.as_ref().unwrap().is_cancelled());
+        assert!(op_cancelled(&h));
         let (_, done) = collect_until_done(&h);
         // Stopped in time, or it had already finished: either way it ends cleanly.
         assert!(
@@ -5724,11 +6019,10 @@ mod ui_tests {
         h.w.show().unwrap();
         h.w.window()
             .set_size(slint::LogicalSize::new(1180.0, 720.0));
-        h.w.set_op_running(true);
         for fraction in [0.25_f32, 0.5, 1.0] {
-            h.w.set_op_fraction(fraction);
-            let (tx, ty, tw, th) = element_geometry(&h, "MainWindow::progress-track");
-            let (fx, fy, fw, fh) = element_geometry(&h, "MainWindow::progress-fill");
+            show_op(&h, "Copying", fraction);
+            let (tx, ty, tw, th) = element_geometry(&h, "StatusRow::progress-track");
+            let (fx, fy, fw, fh) = element_geometry(&h, "StatusRow::progress-fill");
             assert!((fx - tx).abs() < 0.5, "fill starts at {fx}, track at {tx}");
             assert!((fy - ty).abs() < 0.5 && (fh - th).abs() < 0.5);
             assert!(
@@ -5738,11 +6032,11 @@ mod ui_tests {
             );
         }
         // The content check uses the same bar.
-        h.w.set_op_running(false);
+        hide_ops(&h);
         h.w.set_deep_running(true);
         h.w.set_deep_fraction(0.4);
-        let (tx, _, tw, _) = element_geometry(&h, "MainWindow::progress-track");
-        let (fx, _, fw, _) = element_geometry(&h, "MainWindow::progress-fill");
+        let (tx, _, tw, _) = element_geometry(&h, "StatusRow::progress-track");
+        let (fx, _, fw, _) = element_geometry(&h, "StatusRow::progress-fill");
         assert!((fx - tx).abs() < 0.5 && (fw - tw * 0.4).abs() < 0.5);
     }
 
@@ -5753,21 +6047,19 @@ mod ui_tests {
         h.w.show().unwrap();
         h.w.window()
             .set_size(slint::LogicalSize::new(1180.0, 720.0));
-        h.w.set_op_running(true);
-        h.w.set_op_fraction(0.5);
-        h.w.set_op_text("Copying 1 of 2: notes.txt".into());
+        show_op(&h, "Copying 1 of 2: notes.txt", 0.5);
         let stop = ElementHandle::find_by_accessible_label(&h.w, "Stop")
             .next()
             .expect("stop button");
         let stop_x = stop.absolute_position().x;
         let stop_right = stop_x + stop.size().width;
-        let (track_x, _, track_w, _) = element_geometry(&h, "MainWindow::progress-track");
+        let (track_x, _, track_w, _) = element_geometry(&h, "StatusRow::progress-track");
         assert!(
             stop_right <= track_x + 0.5,
             "the bar comes after the stop button"
         );
         // Same row of the window: the bar and the button line up vertically.
-        let (_, bar_y, _, _) = element_geometry(&h, "MainWindow::progress-track");
+        let (_, bar_y, _, _) = element_geometry(&h, "StatusRow::progress-track");
         assert!((bar_y - stop.absolute_position().y).abs() < 20.0);
         assert!(track_w > 100.0);
     }
@@ -6175,7 +6467,7 @@ mod ui_tests {
     }
 
     #[test]
-    fn a_stale_refresh_falls_back_to_a_full_rescan() {
+    fn a_stale_refresh_is_redone_on_the_newer_comparison() {
         let h = harness();
         plant_unseen_file(&h);
         select(&h, "a.txt", 0);
@@ -6187,8 +6479,35 @@ mod ui_tests {
         put(&h.l, "sub/later.txt", "later");
         finish(&h, done);
         settle(&h);
-        assert!(has_entry(&h, "sub/later.txt"), "should have rescanned");
+        // The copy is reflected, and nothing else was rescanned.
         assert_eq!(entry_status(&h, "a.txt"), Some(Status::Identical));
+        assert!(has_entry(&h, "sub/unseen.txt"), "the newer result was kept");
+        assert!(!has_entry(&h, "sub/later.txt"), "no full rescan");
+        assert!(
+            h.w.get_status().starts_with("Copied"),
+            "{}",
+            h.w.get_status()
+        );
+    }
+
+    #[test]
+    fn a_refresh_for_other_folders_falls_back_to_a_full_rescan() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("copy".into());
+        let (_, done) = collect_until_done(&h);
+        // The window now shows other folders, so the refresh cannot apply.
+        let other = tempfile::tempdir().unwrap();
+        let (l2, r2) = (other.path().join("l"), other.path().join("r"));
+        put(&l2, "n.txt", "n");
+        put(&r2, "n.txt", "n");
+        h.w.set_left_path(l2.to_string_lossy().into_owned().into());
+        h.w.set_right_path(r2.to_string_lossy().into_owned().into());
+        recompare(&h);
+        finish(&h, done);
+        settle(&h);
+        assert!(has_entry(&h, "n.txt"));
+        assert!(!has_entry(&h, "a.txt"));
     }
 
     #[test]
@@ -6354,5 +6673,394 @@ mod ui_tests {
     #[test]
     fn the_content_check_names_only_the_base_file() {
         assert_eq!(base_name(Path::new("docs/deep/readme.txt")), "readme.txt");
+    }
+
+    // ---- parallel operations ----
+
+    /// Wait for `n` operations to finish and hand each to the controller.
+    fn finish_all(h: &Harness, n: usize) -> Vec<String> {
+        let mut texts = Vec::new();
+        while texts.len() < n {
+            match h
+                .rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("operation never finished")
+            {
+                Msg::OpDone { id, text, refresh } => {
+                    on_op_done(&h.ctrl, &h.w, id, text.clone(), refresh);
+                    texts.push(text);
+                }
+                Msg::Refreshed { refresh, attempt } => {
+                    on_refreshed(&h.ctrl, &h.w, refresh, attempt)
+                }
+                _ => {}
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn copy_and_delete_run_at_the_same_time_each_with_its_own_bar() {
+        let h = harness();
+        put(&h.l, "big/one.txt", &"1".repeat(40_000));
+        recompare(&h);
+        select(&h, "big", 0);
+        h.w.invoke_ctx_action("copy".into());
+        select(&h, "both.txt", 1);
+        h.w.invoke_ctx_action("delete".into());
+        h.w.invoke_confirm_yes();
+        let rows = op_rows(&h);
+        assert_eq!(rows.len(), 2, "both operations are running");
+        assert!(rows[0].text.starts_with("Copying"));
+        assert!(rows[1].text.starts_with("Deleting"));
+        assert_ne!(rows[0].id, rows[1].id);
+        assert_eq!(h.w.get_status_rows(), 2);
+        let texts = finish_all(&h, 2);
+        settle(&h);
+        assert!(texts.iter().any(|t| t.starts_with("Copied")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("Deleted")), "{texts:?}");
+        assert!(op_rows(&h).is_empty());
+        assert_eq!(h.w.get_status_rows(), 1);
+        // Both changes show up in the comparison.
+        assert_eq!(entry_status(&h, "big/one.txt"), Some(Status::Identical));
+        assert_eq!(entry_status(&h, "both.txt"), Some(Status::LeftOnly));
+        assert!(h.r.join("big/one.txt").exists() && !h.r.join("both.txt").exists());
+    }
+
+    #[test]
+    fn the_status_bar_grows_by_a_row_for_each_extra_process() {
+        let h = harness();
+        h.w.show().unwrap();
+        h.w.window()
+            .set_size(slint::LogicalSize::new(1180.0, 720.0));
+        let height = |h: &Harness| element_geometry(h, "MainWindow::status-bar").3;
+        let one = height(&h);
+        assert!((one - 26.0).abs() < 0.5, "idle: {one}");
+        show_op(&h, "Copying 1 of 2: a.txt", 0.5);
+        assert!(
+            (height(&h) - one).abs() < 0.5,
+            "one process still fits one row"
+        );
+        let model = h.ctrl.borrow().ops_model.clone();
+        model.push(OpRow {
+            id: 2,
+            text: "Deleting 1 of 3: b.txt".into(),
+            fraction: 0.2,
+        });
+        assert!(
+            (height(&h) - 2.0 * one).abs() < 0.5,
+            "two processes, two rows"
+        );
+        h.w.set_deep_running(true);
+        assert!(
+            (height(&h) - 3.0 * one).abs() < 0.5,
+            "a content check adds a row"
+        );
+        let stops =
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&h.w, "Stop").count();
+        assert_eq!(stops, 2, "each operation has its own red X");
+        h.w.set_deep_running(false);
+        hide_ops(&h);
+        assert!((height(&h) - one).abs() < 0.5, "back to one row");
+    }
+
+    #[test]
+    fn stopping_one_operation_leaves_the_other_running() {
+        let h = harness();
+        put(&h.l, "big/one.txt", &"1".repeat(40_000));
+        recompare(&h);
+        select(&h, "big", 0);
+        h.w.invoke_ctx_action("copy".into());
+        select(&h, "r_only.txt", 1);
+        h.w.invoke_ctx_action("delete".into());
+        h.w.invoke_confirm_yes();
+        let second = op_rows(&h)[1].id;
+        h.w.invoke_op_stop(second);
+        assert_eq!(h.w.get_confirm_title(), "Stop deleting?");
+        h.w.invoke_confirm_yes();
+        {
+            let c = h.ctrl.borrow();
+            assert!(!c.ops[0].cancel.is_cancelled(), "the copy keeps going");
+            assert!(c.ops[1].cancel.is_cancelled());
+        }
+        assert_eq!(op_rows(&h)[1].text, "Stopping…");
+        finish_all(&h, 2);
+        settle(&h);
+        assert!(h.r.join("big/one.txt").exists());
+    }
+
+    #[test]
+    fn no_copy_move_delete_or_rename_while_a_comparison_is_scanning() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.set_busy(true);
+        let menu = open_menu(&h, "a.txt", 0);
+        for item in ["Copy to Right", "Move to Right", "Delete…", "Rename…"] {
+            assert!(
+                !menu_enabled(&menu, item),
+                "{item} must be off while scanning"
+            );
+        }
+        select(&h, "a.txt", 0);
+        for action in ["copy", "move", "delete", "rename"] {
+            h.w.invoke_ctx_action(action.into());
+            assert!(op_rows(&h).is_empty(), "{action} started during a scan");
+            assert!(
+                !h.w.get_show_confirm() && !h.w.get_show_rename(),
+                "{action}"
+            );
+            assert!(
+                h.w.get_status().contains("Wait for the comparison"),
+                "{}",
+                h.w.get_status()
+            );
+        }
+        // A confirmation answered after a scan began is refused too.
+        h.w.set_busy(false);
+        h.w.invoke_ctx_action("delete".into());
+        assert!(h.w.get_show_confirm());
+        h.w.set_busy(true);
+        h.w.invoke_confirm_yes();
+        assert!(op_rows(&h).is_empty());
+        assert!(h.l.join("a.txt").exists());
+        h.w.set_busy(false);
+        // Once the scan is over, they work again.
+        let menu = open_menu(&h, "a.txt", 0);
+        assert!(menu_enabled(&menu, "Copy to Right"));
+    }
+
+    #[test]
+    fn only_one_comparison_runs_at_a_time() {
+        let h = harness();
+        start_compare_run(&h.ctrl, &h.w, false);
+        assert!(h.w.get_busy());
+        let first = h.ctrl.borrow().cancel.clone().unwrap();
+        // A second start while scanning does not start another scan: the
+        // controller still holds the first scan's stop token.
+        start_compare_run(&h.ctrl, &h.w, false);
+        // A refresh stops the running scan and starts once it has stopped.
+        refresh_compare(&h.ctrl, &h.w, false);
+        assert!(first.is_cancelled());
+        assert!(
+            h.ctrl.borrow().cancel.as_ref().unwrap().is_cancelled(),
+            "a second scan was started alongside the first"
+        );
+        assert!(h.ctrl.borrow().refresh_queued);
+        settle(&h);
+        assert!(!h.w.get_busy());
+    }
+
+    #[test]
+    fn an_operation_on_items_already_being_worked_on_is_refused() {
+        let h = harness();
+        put(&h.l, "big/one.txt", &"1".repeat(40_000));
+        recompare(&h);
+        expand(&h, "big");
+        select(&h, "big", 0);
+        h.w.invoke_ctx_action("copy".into());
+        // Deleting a file inside the folder being copied.
+        select(&h, "one.txt", 0);
+        h.w.invoke_ctx_action("delete".into());
+        assert!(!h.w.get_show_confirm());
+        assert!(
+            h.w.get_status().contains("copy that is still running"),
+            "{}",
+            h.w.get_status()
+        );
+        assert_eq!(op_rows(&h).len(), 1);
+        // A different item is fine.
+        select(&h, "both.txt", 0);
+        h.w.invoke_ctx_action("copy".into());
+        assert_eq!(op_rows(&h).len(), 2);
+        finish_all(&h, 2);
+        settle(&h);
+        assert!(h.l.join("big/one.txt").exists());
+    }
+
+    #[test]
+    fn synchronizing_waits_for_running_operations() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("copy".into());
+        open_sync_dialog(&h.ctrl, &h.w);
+        assert!(!h.w.get_show_sync());
+        assert!(h.w.get_status().contains("before synchronizing"));
+        finish_all(&h, 1);
+        settle(&h);
+        open_sync_dialog(&h.ctrl, &h.w);
+        assert!(h.w.get_show_sync());
+    }
+
+    #[test]
+    fn the_selection_survives_an_operation_finishing() {
+        let h = harness();
+        select(&h, "a.txt", 0);
+        h.w.invoke_ctx_action("copy".into());
+        // While it runs, the user picks the next items.
+        select(&h, "both.txt", 0);
+        finish_all(&h, 1);
+        settle(&h);
+        assert!(h.ctrl.borrow().selection.sets[0].contains(Path::new("both.txt")));
+    }
+
+    // ---- hash cache size setting ----
+
+    #[test]
+    fn the_hash_cache_size_is_a_setting_with_a_default() {
+        let h = harness();
+        assert_eq!(h.ctrl.borrow().settings.hash_cache_max, DEFAULT_MAX_ENTRIES);
+        open_settings_dialog(&h.ctrl, &h.w);
+        assert_eq!(h.w.get_settings_cache_max(), "500,000");
+        h.w.set_settings_cache_max("2,000,000".into());
+        settings_save(&h.ctrl, &h.w);
+        assert!(!h.w.get_show_settings());
+        assert_eq!(h.ctrl.borrow().settings.hash_cache_max, 2_000_000);
+        // It is saved with the other settings.
+        assert_eq!(Settings::load().hash_cache_max, 2_000_000);
+        open_settings_dialog(&h.ctrl, &h.w);
+        assert_eq!(h.w.get_settings_cache_max(), "2,000,000");
+    }
+
+    #[test]
+    fn a_bad_hash_cache_size_keeps_the_dialog_open_and_says_why() {
+        let h = harness();
+        for bad in ["", "lots", "-5", "999", "100000001"] {
+            open_settings_dialog(&h.ctrl, &h.w);
+            h.w.set_settings_cache_max(bad.into());
+            settings_save(&h.ctrl, &h.w);
+            assert!(
+                h.w.get_show_settings(),
+                "{bad:?} should not close the dialog"
+            );
+            assert!(
+                h.w.get_settings_error()
+                    .contains("whole number from 1,000 to 100,000,000"),
+                "{bad:?}: {}",
+                h.w.get_settings_error()
+            );
+            assert_eq!(h.ctrl.borrow().settings.hash_cache_max, DEFAULT_MAX_ENTRIES);
+        }
+        // Fixing it clears the message and saves.
+        h.w.set_settings_cache_max("1 000".into());
+        settings_save(&h.ctrl, &h.w);
+        assert!(!h.w.get_show_settings());
+        assert_eq!(h.w.get_settings_error(), "");
+        assert_eq!(h.ctrl.borrow().settings.hash_cache_max, 1_000);
+    }
+
+    #[test]
+    fn lowering_the_hash_cache_size_drops_the_oldest_hashes() {
+        use comparecaracal_core::hashcache::FileStamp;
+        let h = harness();
+        let cache = h.ctrl.borrow().hash_cache.clone().unwrap();
+        let stamp = FileStamp {
+            size: 1,
+            mtime_ns: 1,
+            inode: 1,
+            ctime_ns: 1,
+        };
+        for i in 0..3_000 {
+            cache.put(Path::new(&format!("/fake/f{i}")), &stamp, [0u8; 32]);
+        }
+        cache.flush();
+        assert_eq!(cache.len(), 3_000);
+        open_settings_dialog(&h.ctrl, &h.w);
+        h.w.set_settings_cache_max("2000".into());
+        settings_save(&h.ctrl, &h.w);
+        // Pruning runs in the background and keeps 90% of the new size.
+        let mut left = cache.len();
+        for _ in 0..100 {
+            if left <= 2_000 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            left = cache.len();
+        }
+        assert_eq!(left, 1_800);
+        // Raising it again removes nothing.
+        open_settings_dialog(&h.ctrl, &h.w);
+        h.w.set_settings_cache_max("5000".into());
+        settings_save(&h.ctrl, &h.w);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(cache.len(), 1_800);
+    }
+
+    #[test]
+    fn the_cache_opens_with_the_configured_size() {
+        use comparecaracal_core::hashcache::FileStamp;
+        let h = harness();
+        let cache = h.ctrl.borrow().hash_cache.clone().unwrap();
+        let stamp = FileStamp {
+            size: 1,
+            mtime_ns: 1,
+            inode: 1,
+            ctime_ns: 1,
+        };
+        for i in 0..1_500 {
+            cache.put(Path::new(&format!("/fake/g{i}")), &stamp, [0u8; 32]);
+        }
+        cache.flush();
+        drop(cache);
+        let settings = Settings {
+            hash_cache_max: 1_000,
+            ..h.ctrl.borrow().settings.clone()
+        };
+        h.ctrl.borrow_mut().hash_cache = None;
+        let reopened = open_hash_cache(&settings).unwrap();
+        assert_eq!(reopened.len(), 900);
+    }
+
+    #[test]
+    fn hash_cache_sizes_are_read_with_or_without_grouping() {
+        use crate::license_mgr::{group_digits, parse_hash_cache_max};
+        assert_eq!(parse_hash_cache_max("500000"), Ok(500_000));
+        assert_eq!(parse_hash_cache_max("1,250,000"), Ok(1_250_000));
+        assert_eq!(parse_hash_cache_max(" 2 000 000 "), Ok(2_000_000));
+        assert_eq!(parse_hash_cache_max("3_000"), Ok(3_000));
+        assert!(parse_hash_cache_max("1.5e6").is_err());
+        assert_eq!(group_digits(500_000), "500,000");
+        assert_eq!(group_digits(1_000), "1,000");
+        assert_eq!(group_digits(100_000_000), "100,000,000");
+        assert_eq!(group_digits(999), "999");
+    }
+
+    #[test]
+    fn the_gear_button_at_the_left_of_the_toolbar_opens_settings() {
+        use i_slint_backend_testing::ElementHandle;
+        let h = harness();
+        h.w.show().unwrap();
+        h.w.window()
+            .set_size(slint::LogicalSize::new(1180.0, 720.0));
+        let gear: Vec<_> = ElementHandle::find_by_accessible_label(&h.w, "Settings").collect();
+        assert_eq!(gear.len(), 1, "one Settings button");
+        // Leftmost of the toolbar buttons.
+        let unified = ElementHandle::find_by_accessible_label(&h.w, "Unified view")
+            .next()
+            .unwrap();
+        assert!(gear[0].absolute_position().x < unified.absolute_position().x);
+        assert!(gear[0].absolute_position().x < 20.0, "at the far left");
+        assert!(!h.w.get_show_settings());
+        gear[0].invoke_accessible_default_action();
+        assert!(h.w.get_show_settings(), "the gear opens Settings");
+    }
+
+    #[test]
+    fn folder_arrows_can_be_opened_by_name_for_screen_readers() {
+        use i_slint_backend_testing::ElementHandle;
+        let h = harness();
+        h.w.show().unwrap();
+        h.w.window()
+            .set_size(slint::LogicalSize::new(1180.0, 720.0));
+        assert!(!row_is_open(&h, "dir"));
+        let arrow = ElementHandle::find_by_accessible_label(&h.w, "Expand dir")
+            .next()
+            .expect("the folder arrow has a name");
+        arrow.invoke_accessible_default_action();
+        assert!(row_is_open(&h, "dir"));
+        assert!(
+            ElementHandle::find_by_accessible_label(&h.w, "Collapse dir")
+                .next()
+                .is_some()
+        );
     }
 }

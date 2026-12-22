@@ -471,6 +471,117 @@ mod tests {
         assert!(f.l.join("d/a.txt").exists());
     }
 
+    fn mtime_secs(p: &Path) -> i64 {
+        filetime::FileTime::from_last_modification_time(&fs::metadata(p).unwrap()).unix_seconds()
+    }
+
+    fn set_dir_mtime(p: &Path, secs: i64) {
+        filetime::set_file_mtime(p, filetime::FileTime::from_unix_time(secs, 0)).unwrap();
+    }
+
+    #[test]
+    fn copied_folders_get_their_source_dates() {
+        let f = fx();
+        put(&f.l, "d/a.txt", "A");
+        put(&f.l, "d/sub/b.txt", "B");
+        fs::create_dir_all(f.l.join("d/empty")).unwrap();
+        // Dates are set last, after the files went in.
+        set_dir_mtime(&f.l.join("d/sub"), 1_000_000);
+        set_dir_mtime(&f.l.join("d/empty"), 1_100_000);
+        set_dir_mtime(&f.l.join("d"), 1_200_000);
+        let rep = copy(&f, Side::Left, &["d"]);
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(mtime_secs(&f.r.join("d")), 1_200_000);
+        assert_eq!(mtime_secs(&f.r.join("d/sub")), 1_000_000);
+        assert_eq!(mtime_secs(&f.r.join("d/empty")), 1_100_000);
+    }
+
+    #[test]
+    fn parent_folders_created_for_a_single_file_get_their_source_dates() {
+        let f = fx();
+        put(&f.l, "a/b/c.txt", "C");
+        set_dir_mtime(&f.l.join("a/b"), 1_300_000);
+        set_dir_mtime(&f.l.join("a"), 1_400_000);
+        let rep = copy(&f, Side::Left, &["a/b/c.txt"]);
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_eq!(mtime_secs(&f.r.join("a/b")), 1_300_000);
+        assert_eq!(mtime_secs(&f.r.join("a")), 1_400_000);
+    }
+
+    #[test]
+    fn folders_that_already_existed_are_left_alone() {
+        let f = fx();
+        put(&f.l, "d/new.txt", "N");
+        set_dir_mtime(&f.l.join("d"), 1_000_000);
+        fs::create_dir_all(f.r.join("d")).unwrap();
+        set_dir_mtime(&f.r.join("d"), 1_500_000);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(f.l.join("d"), fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(f.r.join("d"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let rep = copy(&f, Side::Left, &["d"]);
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert_ne!(
+            mtime_secs(&f.r.join("d")),
+            1_000_000,
+            "not given the source date"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(f.r.join("d")).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o755, "its own permissions are kept");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copied_folders_get_their_source_permissions_even_read_only_ones() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fx();
+        put(&f.l, "d/private/p.txt", "P");
+        put(&f.l, "d/locked/l.txt", "L");
+        fs::set_permissions(f.l.join("d/private"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(f.l.join("d"), fs::Permissions::from_mode(0o750)).unwrap();
+        // A read-only folder: its files must still be copied into it first.
+        fs::set_permissions(f.l.join("d/locked"), fs::Permissions::from_mode(0o555)).unwrap();
+        set_dir_mtime(&f.l.join("d/locked"), 1_000_000);
+        let rep = copy(&f, Side::Left, &["d"]);
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let result = (
+            rep.failed.clone(),
+            mode(&f.r.join("d")),
+            mode(&f.r.join("d/private")),
+            mode(&f.r.join("d/locked")),
+            fs::read_to_string(f.r.join("d/locked/l.txt")).ok(),
+            mtime_secs(&f.r.join("d/locked")),
+        );
+        // Let the temp folders be cleaned up.
+        for root in [&f.l, &f.r] {
+            let _ = fs::set_permissions(root.join("d/locked"), fs::Permissions::from_mode(0o755));
+        }
+        assert!(result.0.is_empty(), "{:?}", result.0);
+        assert_eq!(result.1, 0o750);
+        assert_eq!(result.2, 0o700);
+        assert_eq!(result.3, 0o555);
+        assert_eq!(result.4.as_deref(), Some("L"));
+        assert_eq!(result.5, 1_000_000);
+    }
+
+    #[test]
+    fn a_move_keeps_folder_dates_too() {
+        let f = fx();
+        put(&f.l, "m/x.txt", "X");
+        set_dir_mtime(&f.l.join("m"), 1_600_000);
+        let rels = vec![pb("m")];
+        let rep = move_items(&f.l, &f.r, Side::Left, &rels, &CancelToken::new(), &|_| {}).unwrap();
+        assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+        assert!(!f.l.join("m").exists());
+        assert_eq!(mtime_secs(&f.r.join("m")), 1_600_000);
+    }
+
     #[test]
     fn copies_right_to_left_too() {
         let f = fx();

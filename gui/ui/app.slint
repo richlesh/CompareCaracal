@@ -255,6 +255,74 @@ component ToolButton inherits Rectangle {
 }
 
 // One row of the filter popup menu.
+// One copy, move or delete running in the background, shown as a row of the
+// status bar.
+export struct OpRow {
+    id: int,
+    text: string,
+    fraction: float,
+}
+
+// One line of the status bar: an optional stop button, an optional progress
+// bar filling from the left in the Highlight color, the text, and an optional
+// note at the right end.
+component StatusRow inherits Rectangle {
+    in property <bool> stop-visible: false;
+    in property <bool> bar-visible: false;
+    in property <float> fraction: 0;
+    in property <string> text;
+    in property <string> right-text;
+    callback stop();
+    height: 26px;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 12px;
+        if root.stop-visible: Rectangle {
+            width: 22px;
+            ToolButton {
+                y: (parent.height - self.height) / 2;
+                icon: @image-url("icons/op-stop-x.svg");
+                label: "Stop";
+                button-size: 22px;
+                icon-size: 14px;
+                danger: true;
+                tip-above: true;
+                clicked => { root.stop(); }
+            }
+        }
+        if root.bar-visible: Rectangle {
+            width: 150px;
+            progress-track := Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: 8px;
+                border-radius: 4px;
+                background: Theme.border;
+                clip: true;
+                progress-fill := Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    height: parent.height;
+                    width: parent.width * clamp(root.fraction, 0, 1);
+                    background: Theme.highlight;
+                }
+            }
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.text;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.right-text != "": Text {
+            text: root.right-text;
+            color: Theme.muted-text;
+            vertical-alignment: center;
+        }
+    }
+}
+
 component FilterMenuRow inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
@@ -442,6 +510,9 @@ component SideCell inherits Rectangle {
                 width: 14px;
                 if root.is-dir: TouchArea {
                     mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: (root.expanded ? "Collapse " : "Expand ") + root.name;
+                    accessible-action-default => { root.toggle(false); }
                     pointer-event(e) => {
                         if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
                             root.toggle(e.modifiers.alt);
@@ -560,14 +631,21 @@ export component MainWindow inherits Window {
     // Remember file hashes between comparisons, and what is remembered now.
     in-out property <bool> settings-use-hash-cache: true;
     in property <string> settings-cache-info;
+    // How many hashes to keep, as typed, and a problem with what was typed.
+    in-out property <string> settings-cache-max;
+    in property <string> settings-error;
     callback clear-hash-cache();
     // Background content check (hash / byte by byte) running after the quick
     // size and date comparison: the file being compared and overall progress.
     // A copy or move in progress: text naming the file, and how far along.
-    in property <bool> op-running: false;
-    in property <string> op-text;
-    in property <float> op-fraction: 0;
-    callback op-stop();
+    // Copies, moves and deletes running in the background, one status-bar row
+    // each. Several can run at once.
+    in property <[OpRow]> ops: [];
+    out property <bool> op-running: root.ops.length > 0;
+    callback op-stop(int);
+    // Rows the status bar needs: one per running operation, one for a content
+    // check, one for a running comparison.
+    out property <int> status-rows: max(1, root.ops.length + (root.deep-running ? 1 : 0) + (root.busy ? 1 : 0));
     in property <string> confirm-cancel: "Cancel";
     // A notice with just an OK button.
     in property <bool> confirm-info: false;
@@ -767,6 +845,15 @@ export component MainWindow inherits Window {
             padding-right: 10px;
             spacing: 4px;
             ToolButton {
+                icon: @image-url("icons/settings-gear.svg");
+                label: "Settings";
+                clicked => { root.open-settings(); }
+            }
+            Rectangle {
+                width: 9px;
+                Rectangle { x: 4px; width: 1px; background: Theme.border; }
+            }
+            ToolButton {
                 icon: @image-url("icons/view-unified.svg");
                 label: "Unified view";
                 checked: root.view-mode == 0;
@@ -963,6 +1050,9 @@ export component MainWindow inherits Window {
                                     width: 18px;
                                     if r.is-dir: TouchArea {
                                         mouse-cursor: pointer;
+                                        accessible-role: button;
+                                        accessible-label: (r.expanded ? "Collapse " : "Expand ") + r.name;
+                                        accessible-action-default => { root.toggle-dir(i, false); }
                                         pointer-event(e) => {
                                             if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
                                                 root.toggle-dir(i, e.modifiers.alt);
@@ -1183,62 +1273,32 @@ export component MainWindow inherits Window {
         }
 
         // ---- Status bar ---------------------------------------------------
-        Rectangle {
-            height: 26px;
+        // One row per running process, so it grows when more than one runs.
+        status-bar := Rectangle {
+            height: root.status-rows * 26px;
             background: Theme.card-bg;
             border-radius: 4px;
-            HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 10px;
-                spacing: 12px;
-                if root.op-running: Rectangle {
-                    width: 22px;
-                    ToolButton {
-                        y: (parent.height - self.height) / 2;
-                        icon: @image-url("icons/op-stop-x.svg");
-                        label: "Stop";
-                        button-size: 22px;
-                        icon-size: 14px;
-                        danger: true;
-                        tip-above: true;
-                        clicked => { root.op-stop(); }
-                    }
+            VerticalLayout {
+                for op[i] in root.ops: StatusRow {
+                    stop-visible: true;
+                    bar-visible: true;
+                    fraction: op.fraction;
+                    text: op.text;
+                    right-text: i == 0 ? root.summary : "";
+                    stop => { root.op-stop(op.id); }
                 }
-                // The progress bar, right after the stop button. It fills from the
-                // left edge to the right, in the Highlight color.
-                if root.deep-running || root.op-running: Rectangle {
-                    width: 150px;
-                    progress-track := Rectangle {
-                        y: (parent.height - self.height) / 2;
-                        height: 8px;
-                        border-radius: 4px;
-                        background: Theme.border;
-                        clip: true;
-                        progress-fill := Rectangle {
-                            x: 0px;
-                            y: 0px;
-                            height: parent.height;
-                            width: parent.width * clamp(root.op-running ? root.op-fraction : root.deep-fraction, 0, 1);
-                            background: Theme.highlight;
-                        }
-                    }
+                if root.deep-running: StatusRow {
+                    bar-visible: true;
+                    fraction: root.deep-fraction;
+                    text: root.deep-text;
+                    right-text: root.ops.length == 0 ? root.summary : "";
                 }
-                // What is being worked on (the file name), after the bar.
-                Text {
-                    horizontal-stretch: 1;
-                    text: root.busy ? root.progress-text
-                        : (root.op-running ? root.op-text
-                        : (root.deep-running ? root.deep-text
-                        : (root.status != "" ? root.status : root.summary)));
-                    color: Theme.text;
-                    vertical-alignment: center;
-                    overflow: elide;
+                if root.busy: StatusRow {
+                    text: root.progress-text;
                 }
-                Text {
-                    text: root.busy ? "" : root.summary;
-                    color: Theme.muted-text;
-                    vertical-alignment: center;
-                    visible: root.status != "" || root.deep-running || root.op-running;
+                if root.ops.length == 0 && !root.deep-running && !root.busy: StatusRow {
+                    text: root.status != "" ? root.status : root.summary;
+                    right-text: root.status != "" ? root.summary : "";
                 }
             }
         }
@@ -1747,6 +1807,25 @@ export component MainWindow inherits Window {
                     }
                     Button { text: "Clear hash cache"; clicked => { root.clear-hash-cache(); } }
                 }
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Text { text: "Hashes to remember"; color: Theme.text; vertical-alignment: center; }
+                    ClipField {
+                        width: 140px;
+                        text <=> root.settings-cache-max;
+                        edit-op: root.edit-op;
+                        edit-serial: root.edit-serial;
+                        accepted => { root.settings-save(); }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Older ones are dropped beyond this. Each takes roughly half a kilobyte of disk.";
+                        color: Theme.muted-text;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+                }
                 Text {
                     text: "Highlight colors (" + (root.settings-theme-index == 1 ? "Dark" : "Light") + " theme)";
                     font-weight: 700;
@@ -1771,6 +1850,11 @@ export component MainWindow inherits Window {
                     padding: 0px;
                     alignment: start;
                     Button { text: "Reset colors"; clicked => { root.highlight-reset(); } }
+                }
+                if root.settings-error != "": Text {
+                    text: root.settings-error;
+                    color: #d33;
+                    wrap: word-wrap;
                 }
                 HorizontalBox {
                     alignment: end;

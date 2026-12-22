@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+  <!-- Settings: an eight-tooth gear with a round hole in the middle -->
+  <path d="M10.02 4.87 L10.25 2.56 L13.75 2.56 L13.98 4.87 L15.64 5.56 L17.44 4.09 L19.91 6.56 L18.44 8.36 L19.13 10.02 L21.44 10.25 L21.44 13.75 L19.13 13.98 L18.44 15.64 L19.91 17.44 L17.44 19.91 L15.64 18.44 L13.98 19.13 L13.75 21.44 L10.25 21.44 L10.02 19.13 L8.36 18.44 L6.56 19.91 L4.09 17.44 L5.56 15.64 L4.87 13.98 L2.56 13.75 L2.56 10.25 L4.87 10.02 L5.56 8.36 L4.09 6.56 L6.56 4.09 L8.36 5.56 Z"/>
+  <circle cx="12" cy="12" r="3"/>
+</svg>

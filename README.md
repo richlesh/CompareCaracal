@@ -9,7 +9,7 @@ and Settings) along with the licensing, theming, and packaging machinery. The
 compare, diff, merge and sync logic lives in a UI-free `core` crate that the
 GUI and the command-line tool share.
 
-Version: 1.0.0
+Version: 1.1.0
 
 Platforms: Linux (x64, arm64), Windows (x64, arm64) and macOS (arm64).
 
@@ -35,7 +35,7 @@ Platforms: Linux (x64, arm64), Windows (x64, arm64) and macOS (arm64).
     compare). A hash is reused only while the file's size, modified time and,
     on macOS and Linux, inode and change time are all unchanged, so repeat
     comparisons skip reading files that did not change. Settings can turn it
-    off or clear it.
+    off, clear it, or set how many hashes it keeps (500,000 by default).
   - **Quick refresh**: after a copy, move, rename or delete, only the items
     that changed are looked at again. Folders you did not touch are not
     rescanned, hashed or compared byte for byte.
@@ -56,7 +56,11 @@ Platforms: Linux (x64, arm64), Windows (x64, arm64) and macOS (arm64).
   Copy and move skip files the other side already has with the same size and
   date, show progress with the current file name, and can be stopped with a
   red X; a stopped move never removes originals. Delete goes to the Trash by
-  default. The app will not quit while an operation is running.
+  default. Several copies, moves and deletes can run at once, each with its
+  own progress bar and red X; the status bar grows a row for each. An
+  operation on items another one is already working on is refused, and none
+  can start while a comparison is scanning (only one scan runs at a time).
+  The app will not quit while an operation is running.
 - **Text diff** — double-click a file to open a side-by-side diff with
   character-level highlights inside changed lines, synchronized scrolling, and
   Previous / Next Difference. Options to ignore leading/trailing or all
@@ -69,8 +73,10 @@ Platforms: Linux (x64, arm64), Windows (x64, arm64) and macOS (arm64).
 - **Synchronize** — mirror (either direction), update (copy new and newer
   files, never delete) or two-way. The Sync dialog shows every action first and
   lets you deselect items. Copies go through a temporary file and an atomic
-  rename and keep the modified time and permissions. Deleted items go to the
-  Trash by default; folders are removed only when empty.
+  rename and keep the modified time and permissions. Folders created by a
+  copy, move or sync get the source folder's modified time and (on macOS and
+  Linux) its permissions; owner and group are not copied. Deleted items go to
+  the Trash by default; folders are removed only when empty.
 - **Command line** — the same engine without the window (see below).
 - **Theming** that follows the OS accent color, with Light and Dark themes, a
   selectable font size and configurable highlight colors per theme.

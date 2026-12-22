@@ -45,7 +45,7 @@ fn main() {
         // properties show a friendly "CompareCaracal" (via FileDescription)
         // instead of the raw "comparecaracal-gui.exe" filename. Combined with the
         // icon.
-        let ver = env!("CARGO_PKG_VERSION"); // e.g. "1.0.0"
+        let ver = env!("CARGO_PKG_VERSION"); // e.g. "1.1.0"
         let mut parts = ver.split('.').map(|s| s.parse::<u16>().unwrap_or(0));
         let (maj, min, pat) = (
             parts.next().unwrap_or(0),
