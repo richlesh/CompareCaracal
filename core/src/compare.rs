@@ -981,14 +981,26 @@ mod tests {
 
     type Row = (PathBuf, Option<Meta>, Option<Meta>, Status, Option<Newer>);
 
+    /// What a compare result says about each entry. Folder modification times
+    /// are left out: they never affect a folder's status, and NTFS updates
+    /// them a moment after files inside change, so two scans a few
+    /// milliseconds apart can see different values.
     fn view(res: &DiffResult) -> Vec<Row> {
+        let meta = |m: &Option<Meta>| {
+            m.clone().map(|mut m| {
+                if m.kind == EntryKind::Dir {
+                    m.mtime = None;
+                }
+                m
+            })
+        };
         res.entries
             .iter()
             .map(|e| {
                 (
                     e.rel.clone(),
-                    e.left.clone(),
-                    e.right.clone(),
+                    meta(&e.left),
+                    meta(&e.right),
                     e.status,
                     e.newer,
                 )
