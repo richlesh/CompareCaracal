@@ -62,7 +62,7 @@ embed-resource = "3"
 
 # Compile the .slint UI files into Rust at build time.
 [build-dependencies]
-slint-build = "1.18"
+glowingcat-rust-kit-build.workspace = true
 
 # Package metadata for cargo-deb / cargo-generate-rpm (Linux installers).
 [package.metadata.deb]

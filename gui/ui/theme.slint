@@ -1,61 +1,32 @@
-// Shared theme and small widgets used by every CompareCaracal window.
+// CompareCaracal's theme: the shared Glowing Cat theme and widgets from
+// GlowingCatRustKit, plus the colors and widgets only CompareCaracal uses.
 
-import { Palette } from "std-widgets.slint";
+import { Theme, Hyperlink, DialogScrim, ClipField } from "@glowingcat/theme.slint";
 
-// App-wide theme colors, derived from the built-in Palette (whose color-scheme
-// the controller sets to match the Light/Dark setting). Custom surfaces (window
-// background, dialog cards, scrim, muted text, links) read from here so the
-// whole UI — not just the built-in widgets — follows the selected theme.
-export global Theme {
-    // True when the active color scheme is dark. Bound from MainWindow so the
-    // built-in Palette and our own colors stay in lockstep.
-    in property <bool> dark: true;
+export { Theme, Hyperlink, DialogScrim, ClipField }
 
-    out property <brush> window-bg: Palette.background;
-    out property <brush> text: Palette.foreground;
-    out property <brush> muted-text: dark ? #9a9a9a : #666666;
-    out property <brush> card-bg: dark ? #262626 : #f4f4f4;
-    out property <brush> border: dark ? #4a4a4a : #cccccc;
-    out property <brush> scrim: dark ? #000000c0 : #00000060;
-    out property <brush> link: dark ? #5c9dff : #0a58ca;
-    out property <brush> link-hover: dark ? #7fb0ff : #3b7dd8;
-    out property <brush> hairline: dark ? #666666 : #cccccc;
-    out property <brush> hover-row: dark ? #ffffff14 : #00000010;
-    out property <brush> error-text: dark ? #e0a0a0 : #b00020;
-    out property <brush> placeholder-text: dark ? #999999 : #888888;
-    // The user's Highlight color (Settings > Highlight colors): checked
-    // buttons, selected list rows and selected text all use it. The Rust
-    // controller sets it; the values here are the defaults.
-    in property <brush> highlight: #0000ff;
-    // Text that stays readable on the highlight.
-    in property <brush> highlight-text: #ffffff;
-
-    // System accent color, used for focus rings and similar accents. The
-    // controller reads the real OS color and pushes it in here. When
-    // `has-sys-colors` is false we fall back to Slint's Palette defaults.
-    in property <bool> has-sys-colors: false;
-    in property <brush> sys-accent: #808080;
-    out property <brush> accent: has-sys-colors ? sys-accent : Palette.selection-background;
-
-    // ---- Compare colors ------------------------------------------------
+// The folder-view and text-diff colors. The Rust controller overwrites them
+// from the user's highlight colors (Settings); the values here are only the
+// defaults used before that.
+export global CompareColors {
     // The Rust controller overwrites these from the user's highlight colors
     // (Settings); the values here are only the defaults used before that.
     // Folder-view row tints and status text colors.
-    in property <brush> row-bg-different: dark ? #e3b34128 : #f2c20038;
-    in property <brush> row-bg-left: dark ? #58a6ff28 : #1f6feb38;
-    in property <brush> row-bg-right: dark ? #3fb95028 : #2da44e38;
-    in property <brush> row-bg-mismatch: dark ? #f0883e28 : #f9731638;
-    in property <brush> row-bg-error: dark ? #f8514928 : #da363338;
-    in property <brush> fg-different: dark ? #eac666 : #856d00;
-    in property <brush> fg-left: dark ? #79b8ff : #0a3d8f;
-    in property <brush> fg-right: dark ? #7ee787 : #196632;
-    in property <brush> fg-mismatch: dark ? #f4ab70 : #8a3f0c;
-    in property <brush> fg-error: dark ? #f9857f : #781d1b;
+    in property <brush> row-bg-different: Theme.dark ? #e3b34128 : #f2c20038;
+    in property <brush> row-bg-left: Theme.dark ? #58a6ff28 : #1f6feb38;
+    in property <brush> row-bg-right: Theme.dark ? #3fb95028 : #2da44e38;
+    in property <brush> row-bg-mismatch: Theme.dark ? #f0883e28 : #f9731638;
+    in property <brush> row-bg-error: Theme.dark ? #f8514928 : #da363338;
+    in property <brush> fg-different: Theme.dark ? #eac666 : #856d00;
+    in property <brush> fg-left: Theme.dark ? #79b8ff : #0a3d8f;
+    in property <brush> fg-right: Theme.dark ? #7ee787 : #196632;
+    in property <brush> fg-mismatch: Theme.dark ? #f4ab70 : #8a3f0c;
+    in property <brush> fg-error: Theme.dark ? #f9857f : #781d1b;
     // Text-diff line tints and the highlight for changed characters.
-    in property <brush> line-bg-different: dark ? #e3b34147 : #f2c20059;
-    in property <brush> line-bg-left: dark ? #58a6ff47 : #1f6feb59;
-    in property <brush> line-bg-right: dark ? #3fb95047 : #2da44e59;
-    in property <brush> diff-changed-strong: dark ? #d29922ad : #ffc107ad;
+    in property <brush> line-bg-different: Theme.dark ? #e3b34147 : #f2c20059;
+    in property <brush> line-bg-left: Theme.dark ? #58a6ff47 : #1f6feb59;
+    in property <brush> line-bg-right: Theme.dark ? #3fb95047 : #2da44e59;
+    in property <brush> diff-changed-strong: Theme.dark ? #d29922ad : #ffc107ad;
 
     // Row tints for the folder view, keyed by status kind:
     // 0 identical, 1 different, 2 left only, 3 right only, 4 type differs, 5 error.
@@ -73,7 +44,7 @@ export global Theme {
         if kind == 3 { return fg-right; }
         if kind == 4 { return fg-mismatch; }
         if kind == 5 { return fg-error; }
-        return muted-text;
+        return Theme.muted-text;
     }
     // Text diff: whole-row tints. Row kinds: 0 equal, 1 changed, 2 left only, 3 right only.
     public pure function diff-bg(kind: int) -> brush {
@@ -82,137 +53,9 @@ export global Theme {
         if kind == 3 { return line-bg-right; }
         return transparent;
     }
-    out property <brush> diff-filler: dark ? #ffffff08 : #00000008;
-    out property <brush> gutter-text: dark ? #7d8590 : #8c959f;
+    out property <brush> diff-filler: Theme.dark ? #ffffff08 : #00000008;
+    out property <brush> gutter-text: Theme.dark ? #7d8590 : #8c959f;
 }
-
-// A clickable text link. Emits `open-url` with the URL to open.
-export component Hyperlink inherits TouchArea {
-    in property <string> text;
-    in property <string> url;
-    callback open-url(string);
-    mouse-cursor: pointer;
-    Text {
-        text: root.text;
-        color: touch-hover ? Theme.link-hover : Theme.link;
-        horizontal-alignment: center;
-    }
-    property <bool> touch-hover: root.has-hover;
-    clicked => { root.open-url(root.url); }
-}
-
-// A full-window dark scrim with a centered card. `dismiss` fires when the
-// scrim (outside the card) is clicked.
-export component DialogScrim inherits Rectangle {
-    callback dismiss();
-    background: Theme.scrim;
-    // Catch clicks on the scrim so they don't fall through to the window.
-    TouchArea {
-        clicked => { root.dismiss(); }
-    }
-    @children
-}
-
-// A single-line text field styled to match the dialogs, built on the core
-// `TextInput` so it exposes clipboard functions (`cut`/`copy`/`paste`/
-// `select-all`). The stock std-widgets `LineEdit` does not re-export those, so
-// the Windows/Linux Edit menu drives these fields instead. The Edit menu bumps
-// `edit-serial` (with `edit-op`); each field watches it and, when it holds
-// focus, performs the op. It also provides the built-in right-click clipboard
-// menu, which works independently of the menu bar.
-export component ClipField inherits Rectangle {
-    in property <string> placeholder-text;
-    in-out property <string> text <=> ti.text;
-    in property <bool> password: false;
-    // Edit-menu broadcast, bound from the Window. op: 1=cut 2=copy 3=paste
-    // 4=select-all; serial increments on each request.
-    in property <int> edit-op;
-    in property <int> edit-serial;
-    // Bumped by the owner after it programmatically rewrites `text` (e.g. live
-    // reformatting). Setting `text` from outside doesn't move the caret, which
-    // would strand it mid-string; on each bump we move the cursor to the end.
-    in property <int> cursor-end-serial;
-    callback accepted();
-    callback edited();
-
-    // Perform the broadcast op, but only for the field that currently has
-    // focus, so exactly one field responds.
-    changed edit-serial => {
-        if ti.has-focus {
-            if root.edit-op == 1 { ti.cut(); }
-            if root.edit-op == 2 { ti.copy(); }
-            if root.edit-op == 3 { ti.paste(); }
-            if root.edit-op == 4 { ti.select-all(); }
-        }
-    }
-
-    // Move the caret to the end after a programmatic reformat. Slint clamps
-    // out-of-range offsets, so a large value lands at the end of the text.
-    changed cursor-end-serial => {
-        ti.set-selection-offsets(1000000, 1000000);
-    }
-
-    height: 32px;
-    border-radius: 6px;
-    border-width: 1px;
-    border-color: ti.has-focus ? Theme.accent : Theme.border;
-    background: Theme.window-bg;
-    forward-focus: ti;
-    clip: true;
-
-    Text {
-        x: 8px;
-        vertical-alignment: center;
-        text: (ti.text == "" && ti.preedit-text == "") ? root.placeholder-text : "";
-        color: Theme.placeholder-text;
-    }
-
-    // A programmatic change (Browse, up, swap…) shows the start of the new text.
-    changed text => {
-        if !ti.has-focus {
-            fl.content-x = 0px;
-        }
-    }
-
-    ContextMenuArea {
-        Menu {
-            MenuItem { title: "Cut"; activated => { ti.cut(); } }
-            MenuItem { title: "Copy"; activated => { ti.copy(); } }
-            MenuItem { title: "Paste"; activated => { ti.paste(); } }
-            MenuItem { title: "Select All"; activated => { ti.select-all(); } }
-        }
-        // The text can be longer than the box: it sits in a Flickable that
-        // scrolls sideways to keep the caret in view while typing or moving it.
-        fl := Flickable {
-            width: root.width;
-            height: root.height;
-            interactive: false;
-            content-width: max(self.width, ti.x + ti.width + 8px);
-            ti := TextInput {
-                x: 8px;
-                width: max(fl.width - 16px, self.preferred-width + 8px);
-                height: fl.height;
-                vertical-alignment: center;
-                single-line: true;
-                color: Theme.text;
-                selection-background-color: Theme.highlight;
-                selection-foreground-color: Theme.highlight-text;
-                input-type: root.password ? InputType.password : InputType.text;
-                accepted => { root.accepted(); }
-                edited => { root.edited(); }
-                cursor-position-changed(pos) => {
-                    // Keep the caret inside the visible part of the box.
-                    if ti.x + pos.x + fl.content-x < 8px {
-                        fl.content-x = min(0px, -(ti.x + pos.x - 8px));
-                    } else if ti.x + pos.x + fl.content-x > fl.width - 14px {
-                        fl.content-x = -(ti.x + pos.x - (fl.width - 14px));
-                    }
-                }
-            }
-        }
-    }
-}
-
 
 // A multi-line text box with the same clipboard routing as ClipField (the Edit
 // menu bumps `edit-serial`; the focused box performs `edit-op`). It scrolls

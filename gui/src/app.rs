@@ -2154,7 +2154,7 @@ fn show_diff_window(
     {
         let dark = main.get_theme_dark();
         let pal = colors::palette(&ctrl.borrow().colors[dark as usize], dark);
-        push_palette(&win.global::<Theme>(), &pal);
+        push_palette(&win.global::<Theme>(), &win.global::<CompareColors>(), &pal);
     }
     win.set_base_font_size(main.get_base_font_size());
     win.set_window_icon(main.get_window_icon());
@@ -3939,32 +3939,34 @@ fn brush3(c: colors::Rgb) -> slint::Brush {
 }
 
 /// Push a derived palette into one window's `Theme` global.
-fn push_palette(t: &Theme<'_>, p: &colors::Palette) {
-    t.set_row_bg_different(brush4(p.row_bg[0]));
-    t.set_row_bg_left(brush4(p.row_bg[1]));
-    t.set_row_bg_right(brush4(p.row_bg[2]));
-    t.set_row_bg_mismatch(brush4(p.row_bg[3]));
-    t.set_row_bg_error(brush4(p.row_bg[4]));
-    t.set_fg_different(brush3(p.fg[0]));
-    t.set_fg_left(brush3(p.fg[1]));
-    t.set_fg_right(brush3(p.fg[2]));
-    t.set_fg_mismatch(brush3(p.fg[3]));
-    t.set_fg_error(brush3(p.fg[4]));
-    t.set_line_bg_different(brush4(p.line_bg[0]));
-    t.set_line_bg_left(brush4(p.line_bg[1]));
-    t.set_line_bg_right(brush4(p.line_bg[2]));
-    t.set_diff_changed_strong(brush4(p.changed_text));
-    t.set_highlight(brush3(p.highlight));
-    t.set_highlight_text(brush3(p.highlight_text));
+fn push_palette(t: &Theme<'_>, cc: &CompareColors<'_>, p: &colors::Palette) {
+    cc.set_row_bg_different(brush4(p.row_bg[0]));
+    cc.set_row_bg_left(brush4(p.row_bg[1]));
+    cc.set_row_bg_right(brush4(p.row_bg[2]));
+    cc.set_row_bg_mismatch(brush4(p.row_bg[3]));
+    cc.set_row_bg_error(brush4(p.row_bg[4]));
+    cc.set_fg_different(brush3(p.fg[0]));
+    cc.set_fg_left(brush3(p.fg[1]));
+    cc.set_fg_right(brush3(p.fg[2]));
+    cc.set_fg_mismatch(brush3(p.fg[3]));
+    cc.set_fg_error(brush3(p.fg[4]));
+    cc.set_line_bg_different(brush4(p.line_bg[0]));
+    cc.set_line_bg_left(brush4(p.line_bg[1]));
+    cc.set_line_bg_right(brush4(p.line_bg[2]));
+    cc.set_diff_changed_strong(brush4(p.changed_text));
+    // The user's Highlight color wins over the OS selection color.
+    t.set_user_highlight(brush3(p.highlight));
+    t.set_user_highlight_text(brush3(p.highlight_text));
+    t.set_has_user_highlight(true);
 }
 
 /// Apply the highlight colors for the current theme to every window.
 fn apply_highlight_colors(ctrl: &Ctrl, w: &MainWindow) {
     let dark = w.get_theme_dark();
     let pal = colors::palette(&ctrl.borrow().colors[dark as usize], dark);
-    push_palette(&w.global::<Theme>(), &pal);
+    push_palette(&w.global::<Theme>(), &w.global::<CompareColors>(), &pal);
     for (_, d) in &ctrl.borrow().diff_windows {
-        push_palette(&d.global::<Theme>(), &pal);
+        push_palette(&d.global::<Theme>(), &d.global::<CompareColors>(), &pal);
     }
 }
 

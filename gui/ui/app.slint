@@ -12,11 +12,12 @@ import {
     HorizontalBox,
     Palette,
 } from "std-widgets.slint";
-import { Theme, Hyperlink, DialogScrim, ClipField, ClipArea } from "theme.slint";
+import { Theme, CompareColors, Hyperlink, DialogScrim, ClipField, ClipArea } from "theme.slint";
+import { AboutDialog, SplashDialog, LicenseDialog, SettingsDialog } from "@glowingcat/dialogs.slint";
 import { TextDiffWindow, DiffRow, DiffSeg } from "diff.slint";
 
 // Re-exported so the Rust controller can instantiate them.
-export { Theme, TextDiffWindow, DiffRow, DiffSeg }
+export { Theme, CompareColors, TextDiffWindow, DiffRow, DiffSeg }
 
 // One visible row of the folder view. Built by the Rust controller.
 export struct FolderRow {
@@ -488,8 +489,8 @@ component SideCell inherits Rectangle {
     callback toggle(bool);
 
     clip: true;
-    background: !root.present ? Theme.diff-filler
-        : (root.sel == 2 ? Theme.highlight : Theme.status-bg(root.kind));
+    background: !root.present ? CompareColors.diff-filler
+        : (root.sel == 2 ? Theme.highlight : CompareColors.status-bg(root.kind));
 
     // A selection in the list that is not active is shown dimmed.
     Rectangle {
@@ -1032,7 +1033,7 @@ export component MainWindow inherits Window {
                     for r[i] in root.rows: Rectangle {
                         height: 24px;
                         background: i == root.selected-row ? Theme.highlight
-                            : Theme.status-bg(r.kind);
+                            : CompareColors.status-bg(r.kind);
                         touch := TouchArea {
                             clicked => { root.selected-row = i; }
                             double-clicked => { root.row-double-clicked(i); }
@@ -1094,7 +1095,7 @@ export component MainWindow inherits Window {
                                 text: r.status;
                                 vertical-alignment: center;
                                 font-weight: 700;
-                                color: i == root.selected-row ? Theme.highlight-text : Theme.status-fg(r.kind);
+                                color: i == root.selected-row ? Theme.highlight-text : CompareColors.status-fg(r.kind);
                             }
                             Text {
                                 width: 80px;
@@ -1429,7 +1430,7 @@ export component MainWindow inherits Window {
                         PatternBox {
                             label: "Include files:";
                             icon: @image-url("icons/include-files.svg");
-                            tint: Theme.fg-right;
+                            tint: CompareColors.fg-right;
                             text <=> root.fe-include-files;
                             edit-op: root.edit-op;
                             edit-serial: root.edit-serial;
@@ -1437,7 +1438,7 @@ export component MainWindow inherits Window {
                         PatternBox {
                             label: "Exclude files:";
                             icon: @image-url("icons/exclude-files.svg");
-                            tint: Theme.fg-error;
+                            tint: CompareColors.fg-error;
                             text <=> root.fe-exclude-files;
                             edit-op: root.edit-op;
                             edit-serial: root.edit-serial;
@@ -1447,7 +1448,7 @@ export component MainWindow inherits Window {
                         PatternBox {
                             label: "Include folders:";
                             icon: @image-url("icons/include-folders.svg");
-                            tint: Theme.fg-right;
+                            tint: CompareColors.fg-right;
                             text <=> root.fe-include-folders;
                             edit-op: root.edit-op;
                             edit-serial: root.edit-serial;
@@ -1455,7 +1456,7 @@ export component MainWindow inherits Window {
                         PatternBox {
                             label: "Exclude folders:";
                             icon: @image-url("icons/exclude-folders.svg");
-                            tint: Theme.fg-error;
+                            tint: CompareColors.fg-error;
                             text <=> root.fe-exclude-folders;
                             edit-op: root.edit-op;
                             edit-serial: root.edit-serial;
@@ -1540,7 +1541,7 @@ export component MainWindow inherits Window {
                     ListView {
                         for p[i] in root.plan-rows: Rectangle {
                             height: 26px;
-                            background: p.kind == 2 ? Theme.status-bg(5) : transparent;
+                            background: p.kind == 2 ? CompareColors.status-bg(5) : transparent;
                             HorizontalLayout {
                                 padding-left: 6px;
                                 spacing: 6px;
@@ -1578,290 +1579,147 @@ export component MainWindow inherits Window {
         }
     }
 
-    // ---- About ----------------------------------------------------------
-    if root.show-about: DialogScrim {
-        dismiss => { root.about-ok(); }
-        Rectangle {
-            width: 280px;
-            height: about-col.preferred-height + 32px;
-            background: Theme.card-bg;
-            border-radius: 10px;
-            border-width: 1px;
-            border-color: Theme.border;
-            about-col := VerticalBox {
-                alignment: center;
-                spacing: 6px;
-                padding: 16px;
-                HorizontalBox {
-                    padding: 0px;
-                    alignment: center;
-                    Image { source: root.app-icon; width: 96px; height: 96px; }
-                }
-                Text { text: "CompareCaracal"; font-size: 20px; font-weight: 700; horizontal-alignment: center; }
-                Text { text: "Version " + root.app-version; color: Theme.muted-text; horizontal-alignment: center; }
-                Text { text: "©2026 Richard Lesh"; color: Theme.muted-text; horizontal-alignment: center; }
-                Text { text: "Built with Slint"; color: Theme.muted-text; horizontal-alignment: center; }
-                Hyperlink {
-                    text: "Glowing Cat Software";
-                    url: "https://glowingcat.com/CompareCaracal.html";
-                    open-url(u) => { root.open-url(u); }
-                }
-                Hyperlink {
-                    text: "Report issues on GitHub";
-                    url: "https://github.com/richlesh/CompareCaracal/issues";
-                    open-url(u) => { root.open-url(u); }
-                }
-                if root.about-licensed: Text {
-                    text: "Thank you for donating to\nGlowing Cat Software!";
-                    color: Theme.text;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                }
-                HorizontalBox {
-                    padding: 0px;
-                    alignment: center;
-                    Button { text: "OK"; min-width: 90px; clicked => { root.about-ok(); } }
-                }
-            }
-        }
+    // ---- About, Splash, License Key, Settings (shared GlowingCatRustKit dialogs)
+    if root.show-about: AboutDialog {
+        app-name: "CompareCaracal";
+        version: root.app-version;
+        icon: root.app-icon;
+        website: "https://glowingcat.com/CompareCaracal.html";
+        issues: "https://github.com/richlesh/CompareCaracal/issues";
+        licensed: root.about-licensed;
+        ok => { root.about-ok(); }
+        open-url(u) => { root.open-url(u); }
     }
 
-    // ---- Splash (startup / donation nag) --------------------------------
-    if root.show-splash: DialogScrim {
-        dismiss => { root.splash-dismiss(); }
-        Rectangle {
-            width: 280px;
-            height: splash-col.preferred-height + 32px;
-            background: Theme.card-bg;
-            border-radius: 10px;
-            border-width: 1px;
-            border-color: Theme.border;
-            splash-col := VerticalBox {
-                alignment: center;
-                spacing: 6px;
-                padding: 16px;
-                HorizontalBox {
-                    padding: 0px;
-                    alignment: center;
-                    Image { source: root.app-icon; width: 96px; height: 96px; }
-                }
-                Text { text: "CompareCaracal"; font-size: 20px; font-weight: 700; horizontal-alignment: center; }
-                Text { text: "Version " + root.app-version; color: Theme.muted-text; horizontal-alignment: center; }
-                HorizontalBox {
-                    padding: 0px;
-                    alignment: center;
-                    Text {
-                        text: "If you enjoy using this product please consider donating to help fund this and other open source projects.";
-                        color: Theme.text;
-                        wrap: word-wrap;
-                        horizontal-alignment: center;
-                        max-width: 200px;
-                    }
-                }
-                Hyperlink {
-                    text: "Donate at Glowing Cat Software";
-                    url: "https://glowingcat.com/CompareCaracal.html";
-                    open-url(u) => { root.open-url(u); }
-                }
-                HorizontalBox {
-                    padding: 0px;
-                    alignment: center;
-                    Button { text: "OK"; min-width: 90px; clicked => { root.splash-dismiss(); } }
-                }
-            }
-        }
+    if root.show-splash: SplashDialog {
+        app-name: "CompareCaracal";
+        version: root.app-version;
+        icon: root.app-icon;
+        website: "https://glowingcat.com/CompareCaracal.html";
+        ok => { root.splash-dismiss(); }
+        open-url(u) => { root.open-url(u); }
     }
 
-    // ---- License Key ----------------------------------------------------
-    if root.show-license: DialogScrim {
-        dismiss => { root.license-cancel(); }
-        Rectangle {
-            width: 360px;
-            height: lic-col.preferred-height + 32px;
-            background: Theme.card-bg;
-            border-radius: 10px;
-            border-width: 1px;
-            border-color: Theme.border;
-            lic-col := VerticalBox {
-                alignment: start;
-                spacing: 8px;
-                padding: 16px;
-                Text { text: "License Key"; font-size: 18px; font-weight: 700; horizontal-alignment: center; }
-                Text { text: "Enter your email address and license key"; color: Theme.muted-text; horizontal-alignment: center; wrap: word-wrap; }
-                ClipField {
-                    placeholder-text: "Your email address";
-                    text <=> root.license-email;
-                    edit-op: root.edit-op;
-                    edit-serial: root.edit-serial;
-                    edited => { root.license-key-edited(); }
-                }
-                ClipField {
-                    placeholder-text: "XXXX-XXXX-XXXX-XXXX";
-                    text <=> root.license-key;
-                    edit-op: root.edit-op;
-                    edit-serial: root.edit-serial;
-                    cursor-end-serial: root.license-key-cursor-serial;
-                    edited => { root.license-key-edited(); }
-                    accepted => { if root.license-valid { root.license-save(); } }
-                }
-                Hyperlink {
-                    text: "Donate at Glowing Cat Software to get a license key.";
-                    url: "https://glowingcat.com/CompareCaracal.html";
-                    open-url(u) => { root.open-url(u); }
-                }
-                if root.license-msg != "": Text { text: root.license-msg; color: Theme.error-text; wrap: word-wrap; }
-                HorizontalBox {
-                    alignment: end;
-                    Button { text: "Cancel"; clicked => { root.license-cancel(); } }
-                    Button { text: "Save"; enabled: root.license-valid; clicked => { root.license-save(); } }
-                }
-            }
-        }
+    if root.show-license: LicenseDialog {
+        email <=> root.license-email;
+        key <=> root.license-key;
+        valid: root.license-valid;
+        message: root.license-msg;
+        website: "https://glowingcat.com/CompareCaracal.html";
+        edit-op: root.edit-op;
+        edit-serial: root.edit-serial;
+        key-cursor-serial: root.license-key-cursor-serial;
+        key-edited => { root.license-key-edited(); }
+        save => { root.license-save(); }
+        cancel => { root.license-cancel(); }
+        open-url(u) => { root.open-url(u); }
     }
 
-    // ---- Settings -------------------------------------------------------
-    if root.show-settings: DialogScrim {
-        dismiss => { root.settings-cancel(); }
-        Rectangle {
-            width: 560px;
-            height: set-col.preferred-height + 32px;
-            background: Theme.card-bg;
-            border-radius: 10px;
-            border-width: 1px;
-            border-color: Theme.border;
-            set-col := VerticalBox {
-                alignment: start;
-                spacing: 8px;
-                padding: 16px;
-                Text { text: "Settings"; font-size: 18px; font-weight: 700; horizontal-alignment: center; }
-                HorizontalBox {
-                    padding: 0px;
-                    spacing: 8px;
-                    Text { text: "Theme"; color: Theme.text; vertical-alignment: center; }
-                    ComboBox {
-                        horizontal-stretch: 1;
-                        model: ["Light", "Dark"];
-                        current-index <=> root.settings-theme-index;
-                        // Apply live so the user sees the change immediately.
-                        selected(v) => { root.theme-changed(self.current-index); }
-                    }
-                }
-                HorizontalBox {
-                    padding: 0px;
-                    spacing: 8px;
-                    Text { text: "Font Size"; color: Theme.text; vertical-alignment: center; }
-                    ComboBox {
-                        horizontal-stretch: 1;
-                        model: ["System", "Small", "Medium", "Large"];
-                        current-index <=> root.settings-font-index;
-                        // Apply live so the user sees the change immediately.
-                        selected(v) => { root.font-size-changed(self.current-index); }
-                    }
-                }
-                HorizontalBox {
-                    padding: 0px;
-                    spacing: 8px;
-                    Text { text: "Default Compare"; color: Theme.text; vertical-alignment: center; }
-                    ComboBox {
-                        horizontal-stretch: 1;
-                        model: ["Size and time", "Content hash", "Byte by byte"];
-                        current-index <=> root.settings-mode-index;
-                    }
-                }
-                CheckBox {
-                    text: "Move deleted files to the Trash";
-                    checked <=> root.settings-use-trash;
-                }
-                HorizontalBox {
-                    padding: 0px;
-                    spacing: 8px;
-                    Text { text: "Item menu click"; color: Theme.text; vertical-alignment: center; }
-                    ComboBox {
-                        horizontal-stretch: 1;
-                        model: root.context-modifier-names;
-                        current-index <=> root.settings-context-index;
-                    }
-                }
-                Text {
-                    text: "A left click holding this key opens the right-click menu (for one-button mice).";
-                    color: Theme.muted-text;
-                    wrap: word-wrap;
-                }
-                CheckBox {
-                    text: "Warn before hash and byte-by-byte comparisons";
-                    checked <=> root.settings-slow-warning;
-                }
-                CheckBox {
-                    text: "Remember file hashes between comparisons";
-                    checked <=> root.settings-use-hash-cache;
-                }
-                HorizontalBox {
-                    padding: 0px;
-                    spacing: 8px;
-                    Text {
-                        horizontal-stretch: 1;
-                        text: root.settings-cache-info;
-                        color: Theme.muted-text;
-                        wrap: word-wrap;
-                        vertical-alignment: center;
-                    }
-                    Button { text: "Clear hash cache"; clicked => { root.clear-hash-cache(); } }
-                }
-                HorizontalBox {
-                    padding: 0px;
-                    spacing: 8px;
-                    Text { text: "Hashes to remember"; color: Theme.text; vertical-alignment: center; }
-                    ClipField {
-                        width: 140px;
-                        text <=> root.settings-cache-max;
-                        edit-op: root.edit-op;
-                        edit-serial: root.edit-serial;
-                        accepted => { root.settings-save(); }
-                    }
-                    Text {
-                        horizontal-stretch: 1;
-                        text: "Older ones are dropped beyond this. Each takes roughly half a kilobyte of disk.";
-                        color: Theme.muted-text;
-                        wrap: word-wrap;
-                        vertical-alignment: center;
-                    }
-                }
-                Text {
-                    text: "Highlight colors (" + (root.settings-theme-index == 1 ? "Dark" : "Light") + " theme)";
-                    font-weight: 700;
-                    color: Theme.text;
-                }
-                GridLayout {
-                    spacing: 8px;
-                    for hl[i] in root.highlight-rows: HlCell {
-                        row: floor(i / 2);
-                        col: mod(i, 2);
-                        label: hl.label;
-                        swatch: hl.color;
-                        hex: hl.hex;
-                        presets: root.highlight-presets;
-                        edit-op: root.edit-op;
-                        edit-serial: root.edit-serial;
-                        hex-edited(t) => { root.highlight-hex-edited(i, t); }
-                        picked(h) => { root.highlight-picked(i, h); }
-                    }
-                }
-                HorizontalBox {
-                    padding: 0px;
-                    alignment: start;
-                    Button { text: "Reset colors"; clicked => { root.highlight-reset(); } }
-                }
-                if root.settings-error != "": Text {
-                    text: root.settings-error;
-                    color: #d33;
-                    wrap: word-wrap;
-                }
-                HorizontalBox {
-                    alignment: end;
-                    Button { text: "Cancel"; clicked => { root.settings-cancel(); } }
-                    Button { text: "Save"; clicked => { root.settings-save(); } }
-                }
+    if root.show-settings: SettingsDialog {
+        card-width: 560px;
+        theme-index <=> root.settings-theme-index;
+        font-index <=> root.settings-font-index;
+        theme-changed(i) => { root.theme-changed(i); }
+        font-size-changed(i) => { root.font-size-changed(i); }
+        save => { root.settings-save(); }
+        cancel => { root.settings-cancel(); }
+        HorizontalBox {
+            padding: 0px;
+            spacing: 8px;
+            Text { text: "Default Compare"; color: Theme.text; vertical-alignment: center; }
+            ComboBox {
+                horizontal-stretch: 1;
+                model: ["Size and time", "Content hash", "Byte by byte"];
+                current-index <=> root.settings-mode-index;
             }
+        }
+        CheckBox {
+            text: "Move deleted files to the Trash";
+            checked <=> root.settings-use-trash;
+        }
+        HorizontalBox {
+            padding: 0px;
+            spacing: 8px;
+            Text { text: "Item menu click"; color: Theme.text; vertical-alignment: center; }
+            ComboBox {
+                horizontal-stretch: 1;
+                model: root.context-modifier-names;
+                current-index <=> root.settings-context-index;
+            }
+        }
+        Text {
+            text: "A left click holding this key opens the right-click menu (for one-button mice).";
+            color: Theme.muted-text;
+            wrap: word-wrap;
+        }
+        CheckBox {
+            text: "Warn before hash and byte-by-byte comparisons";
+            checked <=> root.settings-slow-warning;
+        }
+        CheckBox {
+            text: "Remember file hashes between comparisons";
+            checked <=> root.settings-use-hash-cache;
+        }
+        HorizontalBox {
+            padding: 0px;
+            spacing: 8px;
+            Text {
+                horizontal-stretch: 1;
+                text: root.settings-cache-info;
+                color: Theme.muted-text;
+                wrap: word-wrap;
+                vertical-alignment: center;
+            }
+            Button { text: "Clear hash cache"; clicked => { root.clear-hash-cache(); } }
+        }
+        HorizontalBox {
+            padding: 0px;
+            spacing: 8px;
+            Text { text: "Hashes to remember"; color: Theme.text; vertical-alignment: center; }
+            ClipField {
+                width: 140px;
+                text <=> root.settings-cache-max;
+                edit-op: root.edit-op;
+                edit-serial: root.edit-serial;
+                accepted => { root.settings-save(); }
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: "Older ones are dropped beyond this. Each takes roughly half a kilobyte of disk.";
+                color: Theme.muted-text;
+                wrap: word-wrap;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            text: "Highlight colors (" + (root.settings-theme-index == 1 ? "Dark" : "Light") + " theme)";
+            font-weight: 700;
+            color: Theme.text;
+        }
+        GridLayout {
+            spacing: 8px;
+            for hl[i] in root.highlight-rows: HlCell {
+                row: floor(i / 2);
+                col: mod(i, 2);
+                label: hl.label;
+                swatch: hl.color;
+                hex: hl.hex;
+                presets: root.highlight-presets;
+                edit-op: root.edit-op;
+                edit-serial: root.edit-serial;
+                hex-edited(t) => { root.highlight-hex-edited(i, t); }
+                picked(h) => { root.highlight-picked(i, h); }
+            }
+        }
+        HorizontalBox {
+            padding: 0px;
+            alignment: start;
+            Button { text: "Reset colors"; clicked => { root.highlight-reset(); } }
+        }
+        if root.settings-error != "": Text {
+            text: root.settings-error;
+            color: #d33;
+            wrap: word-wrap;
         }
     }
 }

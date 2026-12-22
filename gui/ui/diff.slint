@@ -5,7 +5,7 @@
 // visible rows are instantiated (virtualized). The Rust side supplies the rows.
 
 import { Button, CheckBox, ComboBox, ListView, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Theme, CompareColors } from "theme.slint";
 
 export struct DiffSeg {
     text: string,
@@ -40,9 +40,9 @@ component Half inherits Rectangle {
     in property <bool> is-left;
 
     clip: true;
-    background: !root.present ? Theme.diff-filler
+    background: !root.present ? CompareColors.diff-filler
         : (root.kind == 1 || (root.is-left && root.kind == 2) || (!root.is-left && root.kind == 3))
-            ? Theme.diff-bg(root.kind == 1 ? 1 : (root.is-left ? 2 : 3))
+            ? CompareColors.diff-bg(root.kind == 1 ? 1 : (root.is-left ? 2 : 3))
             : transparent;
 
     HorizontalLayout {
@@ -52,7 +52,7 @@ component Half inherits Rectangle {
             text: root.number;
             horizontal-alignment: right;
             vertical-alignment: center;
-            color: Theme.gutter-text;
+            color: CompareColors.gutter-text;
             font-family: root.mono;
             font-size: 12px;
         }
@@ -72,7 +72,7 @@ component Half inherits Rectangle {
             alignment: start;
             spacing: 0px;
             for seg in root.segs: Rectangle {
-                background: seg.changed ? Theme.diff-changed-strong : transparent;
+                background: seg.changed ? CompareColors.diff-changed-strong : transparent;
                 Text {
                     text: seg.text;
                     vertical-alignment: center;
@@ -213,7 +213,7 @@ export component TextDiffWindow inherits Window {
                         x: parent.half;
                         width: 44px;
                         height: parent.height;
-                        background: Theme.diff-filler;
+                        background: CompareColors.diff-filler;
                         HorizontalLayout {
                             alignment: center;
                             spacing: 4px;

@@ -19,3 +19,4 @@ generate_license_key.py
 # Local compare test data
 /test1/
 /test2/
+.cargo/config.toml
