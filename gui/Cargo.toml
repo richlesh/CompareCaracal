@@ -56,10 +56,6 @@ windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_Graphics_
 x11rb = "0.13"
 zbus = { version = "5.14", default-features = false, features = ["async-io", "blocking-api"] }
 
-# Windows: embed the .ico into the executable at build time.
-[target.'cfg(windows)'.build-dependencies]
-embed-resource = "3"
-
 # Compile the .slint UI files into Rust at build time.
 [build-dependencies]
 glowingcat-rust-kit-build.workspace = true

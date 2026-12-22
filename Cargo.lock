@@ -1006,7 +1006,6 @@ dependencies = [
  "comparecaracal-core",
  "core-graphics 0.24.0",
  "dirs",
- "embed-resource",
  "glowingcat-rust-kit",
  "glowingcat-rust-kit-build",
  "i-slint-backend-testing",
@@ -2086,8 +2085,8 @@ dependencies = [
 
 [[package]]
 name = "glowingcat-rust-kit"
-version = "2.2.0"
-source = "git+https://github.com/richlesh/GlowingCatRustKit?tag=2.2.0#09c22525e56c4d8a6944322527ff6434c600b584"
+version = "2.3.0"
+source = "git+https://github.com/richlesh/GlowingCatRustKit?tag=2.3.0#d86d1da13b30fa387efcae11fa93b344f3f85fb5"
 dependencies = [
  "dirs",
  "hmac",
@@ -2104,9 +2103,10 @@ dependencies = [
 
 [[package]]
 name = "glowingcat-rust-kit-build"
-version = "2.2.0"
-source = "git+https://github.com/richlesh/GlowingCatRustKit?tag=2.2.0#09c22525e56c4d8a6944322527ff6434c600b584"
+version = "2.3.0"
+source = "git+https://github.com/richlesh/GlowingCatRustKit?tag=2.3.0#d86d1da13b30fa387efcae11fa93b344f3f85fb5"
 dependencies = [
+ "embed-resource",
  "slint-build",
 ]
 
