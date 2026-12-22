@@ -6,6 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
+// The hex helpers, contrast rule and palette swatches are shared by every
+// Glowing Cat app.
+pub use glowingcat_rust_kit::highlight::{contrast_color, parse_hex, to_hex, Rgb, PRESETS};
+
 /// Number of configurable colors.
 pub const COUNT: usize = 7;
 
@@ -18,13 +22,6 @@ pub const LABELS: [&str; COUNT] = [
     "Error",
     "Changed text",
     "Highlight",
-];
-
-/// Colors offered in the palette popup.
-pub const PRESETS: [&str; 24] = [
-    "#E53935", "#F85149", "#F0883E", "#FB8C00", "#F2C200", "#E3B341", "#FDD835", "#C0CA33",
-    "#43A047", "#3FB950", "#2DA44E", "#00ACC1", "#58A6FF", "#1E88E5", "#1F6FEB", "#5C6BC0",
-    "#8E24AA", "#D81B60", "#6D4C41", "#757575", "#9E9E9E", "#BDBDBD", "#455A64", "#000000",
 ];
 
 /// The six base colors for one theme. Empty strings mean "use the default".
@@ -124,22 +121,7 @@ impl HighlightColors {
     }
 }
 
-pub type Rgb = [u8; 3];
 pub type Rgba = [u8; 4];
-
-/// Parse `#RRGGBB` or `RRGGBB` (case-insensitive, surrounding spaces ignored).
-pub fn parse_hex(s: &str) -> Option<Rgb> {
-    let t = s.trim().trim_start_matches('#');
-    if t.len() != 6 || !t.is_ascii() {
-        return None;
-    }
-    let v = u32::from_str_radix(t, 16).ok()?;
-    Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
-}
-
-pub fn to_hex(c: Rgb) -> String {
-    format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
-}
 
 fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
@@ -165,25 +147,6 @@ pub struct Palette {
     /// The highlight color, and the text color that stays readable on it.
     pub highlight: Rgb,
     pub highlight_text: Rgb,
-}
-
-/// Black or white, whichever reads better on `bg` (WCAG relative luminance).
-pub fn contrast_color(bg: Rgb) -> Rgb {
-    let lin = |c: u8| {
-        let v = c as f32 / 255.0;
-        if v <= 0.03928 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let l = 0.2126 * lin(bg[0]) + 0.7152 * lin(bg[1]) + 0.0722 * lin(bg[2]);
-    // Black text wins when the background is brighter than this midpoint.
-    if l > 0.179 {
-        [0, 0, 0]
-    } else {
-        [255, 255, 255]
-    }
 }
 
 /// Derive the UI palette for a theme. Tints are translucent so they sit well
@@ -212,16 +175,6 @@ pub fn palette(c: &HighlightColors, dark: bool) -> Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hex_round_trip() {
-        assert_eq!(parse_hex("#ff8000"), Some([255, 128, 0]));
-        assert_eq!(parse_hex(" 00ff7F "), Some([0, 255, 127]));
-        assert_eq!(to_hex([1, 2, 255]), "#0102FF");
-        for bad in ["", "#fff", "#12345", "#1234567", "#GGGGGG", "ééé"] {
-            assert_eq!(parse_hex(bad), None, "{bad:?}");
-        }
-    }
 
     #[test]
     fn set_rejects_invalid_and_normalizes_valid() {
@@ -267,7 +220,6 @@ mod tests {
                 assert!(parse_hex(c.get(i)).is_some());
             }
         }
-        assert!(PRESETS.iter().all(|p| parse_hex(p).is_some()));
     }
 
     #[test]
