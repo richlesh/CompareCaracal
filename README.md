@@ -145,7 +145,7 @@ CompareCaracal/
 │       ├── macos_theme.rs / win_theme.rs / linux_theme.rs
 │       └── resources/     # app_icon.png / .ico / .icns / _256.png
 ├── launch/               # macOS launcher shim (Open-With forwarding)
-├── packaging/            # .desktop, entitlements, macOS bundle, Windows installer
+├── packaging/            # .desktop file, Windows installer (Inno Setup)
 ├── PLAN.md               # design notes and roadmap
 └── .github/workflows/    # CI + multi-platform signed Release
 ```
@@ -194,16 +194,19 @@ recent comparisons) persist to
 
 ## Packaging
 
-- **macOS**: `packaging/macos_bundle.sh <target> <out-dir>` builds a signed
-  `.app` + `.dmg` (arm64). The command-line tool is inside the app at
-  `Contents/Resources/bin/comparecaracal`.
+- **macOS**: GlowingCatRustKit's `packaging/macos_bundle.sh <target> <out-dir>`
+  (run from this repository's root) builds a signed `.app` + `.dmg` (arm64)
+  from `[package.metadata.glowingcat]` in `gui/Cargo.toml`. The command-line
+  tool is inside the app at `Contents/Resources/bin/comparecaracal`.
 - **Windows**: `packaging/windows/comparecaracal.iss` (Inno Setup) builds an
   installer that includes the command-line tool, with an optional PATH entry.
 - **Linux**: `cargo deb` / `cargo generate-rpm` using the metadata in
   `gui/Cargo.toml`. Both packages install `comparecaracal` and
   `comparecaracal-gui`.
 
-The GitHub `Release` workflow builds, signs, and publishes all of the above.
+The GitHub `Release` workflow (GlowingCatRustKit's shared release workflow)
+builds, signs, and publishes all of the above. Run it with a version, or tick
+"Dry run" to build and package without committing, tagging or publishing.
 
 ## License
 
