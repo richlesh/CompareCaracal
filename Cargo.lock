@@ -1033,9 +1033,7 @@ dependencies = [
 name = "comparecaracal-launch"
 version = "1.1.0"
 dependencies = [
- "objc2 0.5.3",
- "objc2-app-kit 0.2.2",
- "objc2-foundation 0.2.2",
+ "glowingcat-rust-kit",
 ]
 
 [[package]]
@@ -2088,12 +2086,15 @@ dependencies = [
 
 [[package]]
 name = "glowingcat-rust-kit"
-version = "2.1.0"
-source = "git+https://github.com/richlesh/GlowingCatRustKit?tag=2.1.0#5550c60697233d6e980de24bb0199b235ae3d99e"
+version = "2.2.0"
+source = "git+https://github.com/richlesh/GlowingCatRustKit?tag=2.2.0#09c22525e56c4d8a6944322527ff6434c600b584"
 dependencies = [
  "dirs",
  "hmac",
+ "muda",
+ "objc2 0.5.3",
  "objc2-app-kit 0.2.2",
+ "objc2-foundation 0.2.2",
  "serde",
  "serde_json",
  "sha2",
@@ -2103,8 +2104,8 @@ dependencies = [
 
 [[package]]
 name = "glowingcat-rust-kit-build"
-version = "2.1.0"
-source = "git+https://github.com/richlesh/GlowingCatRustKit?tag=2.1.0#5550c60697233d6e980de24bb0199b235ae3d99e"
+version = "2.2.0"
+source = "git+https://github.com/richlesh/GlowingCatRustKit?tag=2.2.0#09c22525e56c4d8a6944322527ff6434c600b584"
 dependencies = [
  "slint-build",
 ]

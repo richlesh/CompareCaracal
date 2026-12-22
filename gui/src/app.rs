@@ -905,7 +905,7 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
         });
     }
     window.on_open_url(|url| {
-        let _ = webbrowser_open(&url);
+        let _ = glowingcat_rust_kit::browser::open(&url);
     });
     {
         let h = window.as_weak();
@@ -4209,30 +4209,6 @@ fn load_app_icon() -> Option<slint::Image> {
     let mut buf = SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
     buf.make_mut_bytes().copy_from_slice(&img.into_raw());
     Some(slint::Image::from_rgba8(buf))
-}
-
-fn webbrowser_open(url: &str) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(url)
-            .spawn()
-            .map(|_| ())
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .map(|_| ())
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(url)
-            .spawn()
-            .map(|_| ())
-    }
 }
 
 #[cfg(test)]
