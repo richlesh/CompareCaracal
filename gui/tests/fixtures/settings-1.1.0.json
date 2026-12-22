@@ -1,0 +1,80 @@
+{
+  "license_key": "",
+  "license_email": "",
+  "use_count": 2,
+  "theme": "Dark",
+  "font_size": "System",
+  "compare_mode": "Hash",
+  "context_modifier": "control",
+  "skip_slow_warning": true,
+  "use_trash": true,
+  "use_hash_cache": true,
+  "hash_cache_max": 500000,
+  "view_mode": "SideBySide",
+  "highlight_light": {
+    "different": "#F2C200",
+    "left_only": "#1F6FEB",
+    "right_only": "#2DA44E",
+    "type_differs": "#F97316",
+    "error": "#DA3633",
+    "changed_text": "#FFC107",
+    "button": "#0000FF"
+  },
+  "highlight_dark": {
+    "different": "#E3B341",
+    "left_only": "#58A6FF",
+    "right_only": "#3FB950",
+    "type_differs": "#F0883E",
+    "error": "#F85149",
+    "changed_text": "#D29922",
+    "button": "#0000FF"
+  },
+  "last_left": "/tmp/Samples/inventory-1.4",
+  "last_right": "/tmp/Samples/inventory-1.5",
+  "filters": [
+    {
+      "name": "Source code",
+      "filter": {
+        "include_files": [
+          "*.c",
+          "*.h",
+          "*.cpp",
+          "*.hpp",
+          "*.rs",
+          "*.py",
+          "*.js",
+          "*.ts",
+          "*.java",
+          "*.go",
+          "*.cs",
+          "*.swift"
+        ],
+        "exclude_files": [
+          "*.o",
+          "*.obj",
+          "*.exe",
+          "*.dll",
+          "*.so",
+          "*.pyc",
+          "*.class"
+        ],
+        "include_folders": [],
+        "exclude_folders": [
+          "build",
+          "target",
+          "bin",
+          "obj",
+          "node_modules"
+        ],
+        "show_hidden": false
+      }
+    }
+  ],
+  "active_filter": "Source code",
+  "recent": [
+    [
+      "/tmp/Samples/inventory-1.4",
+      "/tmp/Samples/inventory-1.5"
+    ]
+  ]
+}

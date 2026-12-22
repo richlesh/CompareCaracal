@@ -1,99 +1,45 @@
-//! License-key validation and persisted settings.
+//! CompareCaracal's settings and license check, on top of GlowingCatRustKit.
 //!
-//! The license key is derived from the user's email with an HMAC, mirroring the
-//! scheme used across the Glowing Cat apps:
-//!
-//! ```text
-//! key = HMAC-SHA256(LICENSE_SALT, email.to_lowercase().trim())
-//!         -> hex, first 16 chars, uppercased, grouped as XXXX-XXXX-XXXX-XXXX
-//! ```
-//!
-//! Settings (including the saved license) persist to
-//! `~/.config/glowingcat/comparecaracal-settings.json` (migrated from the legacy
-//! `~/.comparecaracal-settings.json` on first use).
+//! The kit keeps the shared part of the settings file (license, use counter,
+//! theme, font size) and the license-key scheme; [`Prefs`] holds
+//! CompareCaracal's own settings. Both are stored together in
+//! `~/.config/glowingcat/comparecaracal-settings.json`.
 
-use hmac::{Hmac, Mac};
+use glowingcat_rust_kit as kit;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::colors::HighlightColors;
 use crate::filters::NamedFilter;
 use crate::license::LICENSE_SALT;
 
-type HmacSha256 = Hmac<Sha256>;
+/// The settings file: the kit's shared fields plus [`Prefs`].
+pub type Settings = kit::Settings<Prefs>;
 
-/// Compute the expected 16-char (dash-less, uppercase) license key for an
-/// email address.
+/// The expected 16-character license key for an email address.
+#[cfg(test)]
 pub fn expected_key(email: &str) -> String {
-    let mut mac =
-        HmacSha256::new_from_slice(LICENSE_SALT.as_bytes()).expect("HMAC accepts any key length");
-    mac.update(email.to_lowercase().trim().as_bytes());
-    let digest = mac.finalize().into_bytes();
-    // Hex-encode, take the first 16 hex chars, uppercase.
-    let hex = digest
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    hex[..16].to_uppercase()
+    kit::license::expected_key(LICENSE_SALT, email)
 }
 
-/// Format a raw (dash-less) key as `XXXX-XXXX-XXXX-XXXX`.
+/// Show a key as `XXXX-XXXX-XXXX-XXXX`.
 pub fn format_key(raw: &str) -> String {
-    let clean: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(16)
-        .collect::<String>()
-        .to_uppercase();
-    clean
-        .as_bytes()
-        .chunks(4)
-        .map(|c| std::str::from_utf8(c).unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("-")
+    kit::license::format_key(raw)
 }
 
-/// Strip formatting (dashes/spaces) from a key, uppercasing.
+/// A key without dashes or spaces, uppercased.
 pub fn normalize_key(key: &str) -> String {
-    key.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_uppercase()
+    kit::license::normalize_key(key)
 }
 
-/// Whether `key` is a valid license for `email`.
+/// Whether `key` is a valid CompareCaracal license for `email`.
 pub fn is_valid(key: &str, email: &str) -> bool {
-    let email = email.trim();
-    if email.is_empty() {
-        return false;
-    }
-    let clean = normalize_key(key);
-    clean.len() == 16 && clean == expected_key(email)
+    kit::license::is_valid(LICENSE_SALT, key, email)
 }
 
-/// Persisted user settings, stored as JSON in the home directory.
+/// CompareCaracal's own settings, stored next to the kit's in the same file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Settings {
-    /// Saved license key (dash-less, uppercase) — empty if unlicensed.
-    #[serde(default)]
-    pub license_key: String,
-    /// Email the license key was issued to.
-    #[serde(default)]
-    pub license_email: String,
-    /// Number of times Compare or Synchronize was pressed; every
-    /// [`NAG_EVERY`] presses the donation splash is shown to unlicensed users.
-    #[serde(default)]
-    pub use_count: u64,
-    /// UI theme: "Light" or "Dark". Defaults to Dark (see `default_theme`) so
-    /// existing settings files without this field keep the original look.
-    #[serde(default = "default_theme")]
-    pub theme: String,
-    /// UI font size: "System", "Small", "Medium", or "Large". Defaults to
-    /// "System" so existing settings files use the OS-defined size.
-    #[serde(default = "default_font_size")]
-    pub font_size: String,
+pub struct Prefs {
     /// Default compare method: "Metadata" (size and time), "Hash" or "Bytes".
     #[serde(default = "default_compare_mode")]
     pub compare_mode: String,
@@ -138,6 +84,17 @@ pub struct Settings {
     /// Most recent comparisons, newest first (left, right).
     #[serde(default)]
     pub recent: Vec<(String, String)>,
+}
+
+impl kit::AppSettings for Prefs {
+    const SLUG: &'static str = "comparecaracal";
+    const LICENSE_SALT: &'static str = LICENSE_SALT;
+
+    /// Fill in default highlight colors for blank or invalid entries.
+    fn sanitize(&mut self) {
+        self.highlight_light = std::mem::take(&mut self.highlight_light).sanitized(false);
+        self.highlight_dark = std::mem::take(&mut self.highlight_dark).sanitized(true);
+    }
 }
 
 fn default_compare_mode() -> String {
@@ -210,89 +167,9 @@ pub const NAG_EVERY: u64 = 5;
 /// Maximum remembered comparisons.
 pub const MAX_RECENT: usize = 20;
 
-/// Default theme when none is stored: Dark (the app's original appearance).
-fn default_theme() -> String {
-    "Dark".to_string()
-}
-
-/// Default font size when none is stored: follow the OS.
-fn default_font_size() -> String {
-    "System".to_string()
-}
-
-/// Fixed font-size tiers (in logical pixels / points at standard DPI).
-pub const SMALL_FONT_PX: f32 = 12.0;
-pub const MEDIUM_FONT_PX: f32 = 15.0;
-pub const LARGE_FONT_PX: f32 = 18.0;
-
-/// Create `dir` (and parents) and restrict it to the owner (0700 on Unix).
-/// Best effort: failures are ignored and surface later as load/save errors.
-fn ensure_private_dir(dir: &Path) {
-    let _ = std::fs::create_dir_all(dir);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-}
-
-/// Write `data` to `path`, creating it owner-only (0600 on Unix).
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-    }
-    f.write_all(data)
-}
-
-/// One-time migration: if `new` doesn't exist but `legacy` does, move it
-/// (rename, falling back to copy + remove) and restrict it to 0600.
-fn migrate_legacy(legacy: &Path, new: &Path) {
-    if new.exists() || !legacy.is_file() {
-        return;
-    }
-    if std::fs::rename(legacy, new).is_err() {
-        if std::fs::copy(legacy, new).is_err() {
-            return;
-        }
-        let _ = std::fs::remove_file(legacy);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(new, std::fs::Permissions::from_mode(0o600));
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Where a test thread keeps its settings instead of the user's home.
-    pub static TEST_HOME: std::cell::RefCell<Option<PathBuf>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// The folder whose `.config/glowingcat` holds the settings file.
-fn settings_home() -> PathBuf {
-    #[cfg(test)]
-    if let Some(h) = TEST_HOME.with(|t| t.borrow().clone()) {
-        return h;
-    }
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
-}
-
 /// Where the hash cache database lives.
 pub fn hash_cache_path() -> Option<PathBuf> {
-    #[cfg(test)]
-    if let Some(h) = TEST_HOME.with(|t| t.borrow().clone()) {
+    if let Some(h) = kit::paths::home_override() {
         return Some(
             h.join(".cache")
                 .join("glowingcat")
@@ -302,22 +179,7 @@ pub fn hash_cache_path() -> Option<PathBuf> {
     comparecaracal_core::hashcache::SqliteHashCache::default_path()
 }
 
-impl Default for Settings {
-    fn default() -> Self {
-        // Deserializing an empty object applies every field's serde default.
-        let s: Settings = serde_json::from_str("{}").expect("empty settings deserialize");
-        s.sanitized()
-    }
-}
-
-impl Settings {
-    /// Fill in default highlight colors for blank or invalid entries.
-    pub fn sanitized(mut self) -> Self {
-        self.highlight_light = std::mem::take(&mut self.highlight_light).sanitized(false);
-        self.highlight_dark = std::mem::take(&mut self.highlight_dark).sanitized(true);
-        self
-    }
-
+impl Prefs {
     /// Index of the compare method in the UI combo (0 size+time, 1 hash, 2 bytes).
     pub fn mode_index(&self) -> i32 {
         match self.compare_mode.to_ascii_lowercase().as_str() {
@@ -383,92 +245,12 @@ impl Settings {
         self.recent.insert(0, pair);
         self.recent.truncate(MAX_RECENT);
     }
-
-    /// Path to `~/.config/glowingcat/comparecaracal-settings.json` (falls back to the
-    /// current dir if the home directory can't be resolved). Creates the config
-    /// dir (0700 on Unix) and migrates the legacy `~/.comparecaracal-settings.json`
-    /// the first time it is resolved.
-    pub fn path() -> PathBuf {
-        let home = settings_home();
-        let dir = home.join(".config").join("glowingcat");
-        ensure_private_dir(&dir);
-        let p = dir.join("comparecaracal-settings.json");
-        migrate_legacy(&home.join(".comparecaracal-settings.json"), &p);
-        p
-    }
-
-    /// Load settings, returning defaults if the file is missing or unreadable.
-    pub fn load() -> Self {
-        match std::fs::read_to_string(Self::path()) {
-            Ok(s) => serde_json::from_str::<Settings>(&s)
-                .map(Settings::sanitized)
-                .unwrap_or_default(),
-            Err(_) => Self::default(),
-        }
-    }
-
-    /// Persist settings to disk (best-effort; returns any IO/serialize error).
-    pub fn save(&self) -> std::io::Result<()> {
-        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        write_private(&Self::path(), json.as_bytes())
-    }
-
-    /// Count one press of Compare or Synchronize. Returns true when the
-    /// donation splash is due: every `every`th press, never for licensed users.
-    pub fn register_use(&mut self, every: u64) -> bool {
-        self.use_count = self.use_count.wrapping_add(1);
-        every > 0 && self.use_count % every == 0 && !self.is_licensed()
-    }
-
-    /// Whether the saved license is currently valid.
-    pub fn is_licensed(&self) -> bool {
-        is_valid(&self.license_key, &self.license_email)
-    }
-
-    /// Whether the UI theme is Dark. Treats any value other than "Light" as
-    /// Dark, so a missing/empty field (older settings, `Default`) is Dark.
-    pub fn theme_is_dark(&self) -> bool {
-        !self.theme.eq_ignore_ascii_case("Light")
-    }
-
-    /// Resolve the configured font size to pixels. "System" uses the provided
-    /// OS size; the fixed tiers are Small = 12, Medium = 15, Large = 18.
-    pub fn font_size_px(&self, system_px: f32) -> f32 {
-        match self.font_size.to_ascii_lowercase().as_str() {
-            "small" => SMALL_FONT_PX,
-            "medium" => MEDIUM_FONT_PX,
-            "large" => LARGE_FONT_PX,
-            // "system" and anything unrecognized fall back to the OS size.
-            _ => system_px,
-        }
-    }
-
-    /// The Font Size combo index: 0 = System, 1 = Small, 2 = Medium, 3 = Large.
-    /// Unrecognized values map to System.
-    pub fn font_size_index(&self) -> i32 {
-        match self.font_size.to_ascii_lowercase().as_str() {
-            "small" => 1,
-            "medium" => 2,
-            "large" => 3,
-            _ => 0,
-        }
-    }
-
-    /// Map a Font Size combo index back to its stored string.
-    pub fn font_size_from_index(index: i32) -> String {
-        match index {
-            1 => "Small",
-            2 => "Medium",
-            3 => "Large",
-            _ => "System",
-        }
-        .to_string()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kit::AppSettings as _;
 
     #[test]
     fn splash_is_due_every_fifth_press_for_unlicensed_users() {
@@ -490,6 +272,7 @@ mod tests {
             ..Settings::default()
         };
         assert!(s.is_licensed());
+        assert!(is_valid(&format_key(&s.license_key), "  A@Example.com "));
         assert!((0..20).all(|_| !s.register_use(NAG_EVERY)));
         assert_eq!(s.use_count, 20);
     }
@@ -505,147 +288,58 @@ mod tests {
         );
         for i in 0..4 {
             let s = Settings {
-                context_modifier: Settings::context_modifier_from_index(i),
+                app: Prefs {
+                    context_modifier: Prefs::context_modifier_from_index(i),
+                    ..Prefs::defaults()
+                },
                 ..Settings::default()
             };
             assert_eq!(s.context_modifier_index(), i);
         }
-        assert_eq!(Settings::context_modifier_from_index(1), "control");
-        assert_eq!(Settings::context_modifier_from_index(2), "alt");
-        assert_eq!(Settings::context_modifier_from_index(3), "meta");
-        assert_eq!(Settings::context_modifier_from_index(99), "none");
+        assert_eq!(Prefs::context_modifier_from_index(1), "control");
+        assert_eq!(Prefs::context_modifier_from_index(2), "alt");
+        assert_eq!(Prefs::context_modifier_from_index(3), "meta");
+        assert_eq!(Prefs::context_modifier_from_index(99), "none");
         // An unrecognized value in the file falls back to the default.
         let bogus = Settings {
-            context_modifier: "sideways".into(),
+            app: Prefs {
+                context_modifier: "sideways".into(),
+                ..Prefs::defaults()
+            },
             ..Settings::default()
         };
         assert_eq!(bogus.context_modifier_index(), want);
         // Old settings files without the field get the default.
-        let old: Settings = serde_json::from_str("{}").unwrap();
+        let old = Settings::from_json("{}");
         assert_eq!(old.context_modifier_index(), want);
     }
 
     #[test]
-    fn expected_key_is_16_upper_hex() {
-        let k = expected_key("user@example.com");
-        assert_eq!(k.len(), 16);
-        assert!(k
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_lowercase()));
+    fn a_settings_file_from_1_1_0_loads_and_saves_unchanged() {
+        // Written by CompareCaracal 1.1.0, before the kit.
+        let old = include_str!("../tests/fixtures/settings-1.1.0.json");
+        let s = Settings::from_json(old);
+        assert_eq!(s.compare_mode, "Hash");
+        assert_eq!(s.filters.len(), 1);
+        assert_eq!(s.filters[0].name, "Source code");
+        let as_value = |t: &str| serde_json::from_str::<serde_json::Value>(t).unwrap();
+        assert_eq!(as_value(&s.to_json().unwrap()), as_value(old));
     }
 
     #[test]
-    fn validation_is_case_and_dash_insensitive_and_email_normalized() {
-        let email = "User@Example.com";
-        let raw = expected_key(email); // 16 upper hex
-        let dashed = format_key(&raw);
-        // Exact.
-        assert!(is_valid(&raw, email));
-        // Dashed form accepted.
-        assert!(is_valid(&dashed, email));
-        // Lowercased key accepted.
-        assert!(is_valid(&raw.to_lowercase(), email));
-        // Email case/whitespace normalized.
-        assert!(is_valid(&raw, "  user@example.com  "));
-    }
-
-    #[test]
-    fn rejects_bad_key_or_empty_email() {
-        let email = "user@example.com";
-        assert!(!is_valid("0000-0000-0000-0000", email));
-        assert!(!is_valid(&expected_key(email), ""));
-        assert!(!is_valid("", email));
-        // Wrong email -> different key.
-        assert!(!is_valid(&expected_key("a@b.com"), "c@d.com"));
-    }
-
-    #[test]
-    fn format_key_groups_in_fours() {
-        assert_eq!(format_key("ABCDEF0123456789"), "ABCD-EF01-2345-6789");
-        assert_eq!(format_key("abcd1234"), "ABCD-1234");
-    }
-
-    #[test]
-    fn theme_defaults_to_dark_and_is_backward_compatible() {
-        // A settings file predating the theme field deserializes to Dark.
-        let s: Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(s.theme, "Dark");
-        assert!(s.theme_is_dark());
-
-        // Explicit values are honored (case-insensitive).
-        let light: Settings = serde_json::from_str(r#"{"theme":"Light"}"#).unwrap();
-        assert!(!light.theme_is_dark());
-        let dark: Settings = serde_json::from_str(r#"{"theme":"Dark"}"#).unwrap();
-        assert!(dark.theme_is_dark());
-
-        // Default::default() has an empty theme, which counts as Dark.
-        assert!(Settings::default().theme_is_dark());
-    }
-
-    #[test]
-    fn font_size_defaults_to_system_and_maps_to_pixels() {
-        // A settings file predating the font_size field defaults to "System".
-        let s: Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(s.font_size, "System");
-        assert_eq!(s.font_size_index(), 0);
-        // System uses the provided OS size verbatim.
-        assert_eq!(s.font_size_px(17.0), 17.0);
-
-        let small: Settings = serde_json::from_str(r#"{"font_size":"Small"}"#).unwrap();
-        assert_eq!(small.font_size_index(), 1);
-        assert_eq!(small.font_size_px(17.0), SMALL_FONT_PX);
-        assert_eq!(small.font_size_px(17.0), 12.0);
-
-        let medium: Settings = serde_json::from_str(r#"{"font_size":"Medium"}"#).unwrap();
-        assert_eq!(medium.font_size_index(), 2);
-        assert_eq!(medium.font_size_px(17.0), MEDIUM_FONT_PX);
-        assert_eq!(medium.font_size_px(17.0), 15.0);
-
-        let large: Settings = serde_json::from_str(r#"{"font_size":"Large"}"#).unwrap();
-        assert_eq!(large.font_size_index(), 3);
-        assert_eq!(large.font_size_px(17.0), LARGE_FONT_PX);
-        assert_eq!(large.font_size_px(17.0), 18.0);
-
-        // Index round-trips through the string mapping.
-        for i in 0..=3 {
-            let name = Settings::font_size_from_index(i);
-            let s = Settings {
-                font_size: name,
-                ..Default::default()
-            };
-            assert_eq!(s.font_size_index(), i);
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn legacy_settings_migrate_with_private_perms() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("comparecaracal-mig-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let legacy = root.join(".comparecaracal-settings.json");
-        std::fs::write(&legacy, b"{\"theme\":\"Light\"}").unwrap();
-        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-        let dir = root.join(".config").join("glowingcat");
-        ensure_private_dir(&dir);
-        let new = dir.join("comparecaracal-settings.json");
-        migrate_legacy(&legacy, &new);
-
-        assert!(!legacy.exists());
-        assert_eq!(std::fs::read(&new).unwrap(), b"{\"theme\":\"Light\"}");
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir), 0o700);
-        assert_eq!(mode(&new), 0o600);
-
-        // An existing new file is never overwritten by a legacy one.
-        std::fs::write(&legacy, b"old").unwrap();
-        migrate_legacy(&legacy, &new);
-        assert_eq!(std::fs::read(&new).unwrap(), b"{\"theme\":\"Light\"}");
-
-        write_private(&new, b"{}").unwrap();
-        assert_eq!(mode(&new), 0o600);
-        let _ = std::fs::remove_dir_all(&root);
+    fn settings_are_kept_in_the_glowingcat_config_folder() {
+        let home = tempfile::tempdir().unwrap();
+        kit::paths::set_home_for_thread(Some(home.path().to_path_buf()));
+        assert_eq!(
+            Settings::path(),
+            home.path()
+                .join(".config/glowingcat/comparecaracal-settings.json")
+        );
+        assert_eq!(
+            hash_cache_path().unwrap(),
+            home.path()
+                .join(".cache/glowingcat/comparecaracal-hashes.sqlite3")
+        );
+        kit::paths::set_home_for_thread(None);
     }
 }

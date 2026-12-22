@@ -1007,7 +1007,7 @@ dependencies = [
  "core-graphics 0.24.0",
  "dirs",
  "embed-resource",
- "hmac",
+ "glowingcat-rust-kit",
  "i-slint-backend-testing",
  "i-slint-backend-winit",
  "image",
@@ -1019,7 +1019,6 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
- "sha2",
  "slint",
  "slint-build",
  "tempfile",
@@ -2085,6 +2084,21 @@ dependencies = [
  "slotmap",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "glowingcat-rust-kit"
+version = "1.0.0"
+source = "git+https://github.com/richlesh/GlowingCatRustKit?tag=1.0.0#d567d04b0befe37a68ed1f7ff530890bed805e8a"
+dependencies = [
+ "dirs",
+ "hmac",
+ "objc2-app-kit 0.2.2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows",
+ "zbus",
 ]
 
 [[package]]

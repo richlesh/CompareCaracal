@@ -19,12 +19,11 @@ tracing-subscriber.workspace = true
 slint = { version = "1.18", features = ["raw-window-handle-06", "unstable-winit-030"] }
 image.workspace = true
 chrono.workspace = true
-hmac.workspace = true
-sha2.workspace = true
 dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 comparecaracal-core.workspace = true
+glowingcat-rust-kit.workspace = true
 rfd.workspace = true
 
 # macOS: read the user's accent/selection colors and system font size via

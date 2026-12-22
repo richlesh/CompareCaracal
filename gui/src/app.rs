@@ -35,8 +35,10 @@ use slint::{ComponentHandle, Model, ModelRc, SharedPixelBuffer, SharedString, Ve
 
 use crate::colors::{self, HighlightColors};
 use crate::filters::{self, NamedFilter};
-use crate::license_mgr::{Settings, NAG_EVERY};
+use crate::license_mgr::{Prefs, Settings, NAG_EVERY};
 use crate::selection::{self, RowRef, SelItem, Selection};
+#[cfg(test)]
+use glowingcat_rust_kit::AppSettings as _;
 
 slint::include_modules!();
 
@@ -629,7 +631,7 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
             if let Some(w) = h.upgrade() {
                 {
                     let mut c = ctrl.borrow_mut();
-                    c.settings.view_mode = Settings::view_mode_from_index(mode);
+                    c.settings.view_mode = Prefs::view_mode_from_index(mode);
                     let _ = c.settings.save();
                 }
                 rebuild_rows(&ctrl, &w);
@@ -1420,7 +1422,7 @@ fn start_compare_run(ctrl: &Ctrl, w: &MainWindow, from_user: bool) {
             let mut c = ctrl.borrow_mut();
             c.settings
                 .remember(&left.to_string_lossy(), &right.to_string_lossy());
-            c.settings.compare_mode = Settings::mode_from_index(w.get_mode_index());
+            c.settings.compare_mode = Prefs::mode_from_index(w.get_mode_index());
             let _ = c.settings.save();
         }
         refresh_recents(ctrl, w);
@@ -4135,7 +4137,7 @@ fn settings_save(ctrl: &Ctrl, w: &MainWindow) {
         let mut c = ctrl.borrow_mut();
         c.settings.theme = if dark { "Dark".into() } else { "Light".into() };
         c.settings.font_size = Settings::font_size_from_index(font_idx);
-        c.settings.compare_mode = Settings::mode_from_index(w.get_settings_mode_index());
+        c.settings.compare_mode = Prefs::mode_from_index(w.get_settings_mode_index());
         c.settings.use_trash = w.get_settings_use_trash();
         c.settings.skip_slow_warning = !w.get_settings_slow_warning();
         c.settings.use_hash_cache = w.get_settings_use_hash_cache();
@@ -4146,7 +4148,7 @@ fn settings_save(ctrl: &Ctrl, w: &MainWindow) {
             (None, true) => open_hash_cache(&c.settings),
         };
         c.settings.context_modifier =
-            Settings::context_modifier_from_index(w.get_settings_context_index());
+            Prefs::context_modifier_from_index(w.get_settings_context_index());
         c.settings.highlight_light = c.colors[0].clone();
         c.settings.highlight_dark = c.colors[1].clone();
         c.settings.save()
@@ -4659,7 +4661,7 @@ mod ui_tests {
         }
         let dir = tempfile::tempdir().unwrap();
         // Settings go to a folder inside the test's own temp dir.
-        crate::license_mgr::TEST_HOME.with(|t| *t.borrow_mut() = Some(dir.path().join("home")));
+        glowingcat_rust_kit::paths::set_home_for_thread(Some(dir.path().join("home")));
         let (l, r) = (dir.path().join("l"), dir.path().join("r"));
         put(&l, "a.txt", "left only file");
         put(&l, "both.txt", "same");
@@ -4670,7 +4672,10 @@ mod ui_tests {
         put(&r, "r_only.txt", "right only file");
         let (tx, rx) = channel();
         let settings = Settings {
-            use_trash: false, // tests must never touch the real Trash
+            app: Prefs {
+                use_trash: false, // tests must never touch the real Trash
+                ..Prefs::defaults()
+            },
             ..Settings::default()
         };
         let ctrl = new_controller(settings, tx);
@@ -7001,10 +7006,8 @@ mod ui_tests {
         }
         cache.flush();
         drop(cache);
-        let settings = Settings {
-            hash_cache_max: 1_000,
-            ..h.ctrl.borrow().settings.clone()
-        };
+        let mut settings = h.ctrl.borrow().settings.clone();
+        settings.hash_cache_max = 1_000;
         h.ctrl.borrow_mut().hash_cache = None;
         let reopened = open_hash_cache(&settings).unwrap();
         assert_eq!(reopened.len(), 900);
