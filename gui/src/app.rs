@@ -6442,6 +6442,18 @@ mod ui_tests {
         assert!(h.w.get_rows().iter().any(|r| r.name == "b.txt"));
     }
 
+    /// An entry's metadata without a folder's modification time: it never
+    /// affects a folder's status, and NTFS updates it a moment after files
+    /// inside change, so two scans milliseconds apart can differ.
+    fn no_dir_time(m: &Option<Meta>) -> Option<Meta> {
+        m.clone().map(|mut m| {
+            if m.kind == EntryKind::Dir {
+                m.mtime = None;
+            }
+            m
+        })
+    }
+
     #[test]
     fn an_incremental_refresh_matches_a_full_compare() {
         let h = harness();
@@ -6456,7 +6468,14 @@ mod ui_tests {
             .unwrap()
             .entries
             .iter()
-            .map(|e| (e.rel.clone(), e.status, e.left.clone(), e.right.clone()))
+            .map(|e| {
+                (
+                    e.rel.clone(),
+                    e.status,
+                    no_dir_time(&e.left),
+                    no_dir_time(&e.right),
+                )
+            })
             .collect();
         recompare(&h);
         settle(&h);
@@ -6468,7 +6487,14 @@ mod ui_tests {
             .unwrap()
             .entries
             .iter()
-            .map(|e| (e.rel.clone(), e.status, e.left.clone(), e.right.clone()))
+            .map(|e| {
+                (
+                    e.rel.clone(),
+                    e.status,
+                    no_dir_time(&e.left),
+                    no_dir_time(&e.right),
+                )
+            })
             .collect();
         assert_eq!(incremental, full);
     }
