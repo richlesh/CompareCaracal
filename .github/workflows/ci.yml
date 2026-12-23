@@ -9,5 +9,5 @@ on:
 # GlowingCatRustKit's shared workflow (at the same tag as the kit dependency).
 jobs:
   test:
-    uses: richlesh/GlowingCatRustKit/.github/workflows/rust-app-ci.yml@2.5.0
+    uses: richlesh/GlowingCatRustKit/.github/workflows/rust-app-ci.yml@2.6.0
     secrets: inherit
