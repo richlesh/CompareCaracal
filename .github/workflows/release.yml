@@ -1,14 +1,14 @@
 name: Release
 
 on:
-  # Manual release: give the version (e.g. 1.2.0). The workflow commits the
+  # Manual release: give the version (e.g. 1.1.0). The workflow commits the
   # version bump, builds every platform, and creates the tag and the GitHub
   # release. With "dry run" it only builds and packages (no commit, tag or
   # release), leaving the packages as workflow artifacts.
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.2.0)"
+        description: "Release version (e.g. 1.1.0)"
         required: true
       dry-run:
         description: "Dry run: build and package only"
