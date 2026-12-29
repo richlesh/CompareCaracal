@@ -1,0 +1,27 @@
+    <!-- Folders and files may be dropped on the Dock or Finder icon. Two
+         folders, or two files, open in a CompareCaracal window to compare.
+         Alternate rank keeps CompareCaracal out of the way as a default
+         app; Viewer means it never modifies what is opened. -->
+    <key>CFBundleDocumentTypes</key>
+    <array>
+      <dict>
+        <key>CFBundleTypeName</key>        <string>Folder</string>
+        <key>CFBundleTypeRole</key>        <string>Viewer</string>
+        <key>LSHandlerRank</key>           <string>Alternate</string>
+        <key>LSItemContentTypes</key>
+        <array>
+          <string>public.folder</string>
+        </array>
+        <key>CFBundleTypeIconFile</key>    <string>app_icon</string>
+      </dict>
+      <dict>
+        <key>CFBundleTypeName</key>        <string>File</string>
+        <key>CFBundleTypeRole</key>        <string>Viewer</string>
+        <key>LSHandlerRank</key>           <string>Alternate</string>
+        <key>LSItemContentTypes</key>
+        <array>
+          <string>public.item</string>
+        </array>
+        <key>CFBundleTypeIconFile</key>    <string>app_icon</string>
+      </dict>
+    </array>

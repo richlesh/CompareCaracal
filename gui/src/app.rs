@@ -337,6 +337,9 @@ pub fn run() -> Result<(), slint::PlatformError> {
 
     #[cfg(target_os = "macos")]
     let _macos_menu = crate::menu_macos::install(&window);
+    // Items dropped on the Dock icon while the app is running open a new window.
+    #[cfg(target_os = "macos")]
+    crate::open_macos::install();
 
     // A window opened from the File menu does not nag again at startup.
     if !licensed && !fresh {
@@ -503,7 +506,7 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
     {
         let h = window.as_weak();
         window.on_new_window(move || {
-            if let Err(e) = open_new_window() {
+            if let Err(e) = open_new_window(&[]) {
                 if let Some(w) = h.upgrade() {
                     w.set_status(SharedString::from(format!(
                         "Could not open a new window: {e}"
@@ -1324,8 +1327,9 @@ fn clean_path(s: &str) -> PathBuf {
 }
 
 /// Open another compare window. Each window is its own instance of the app,
-/// with its own folders, results and filter, so they cannot interfere.
-fn open_new_window() -> std::io::Result<()> {
+/// with its own folders, results and filter, so they cannot interfere. `paths`
+/// (at most two) are put in the new window as the left and right sides.
+pub(crate) fn open_new_window(paths: &[String]) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     #[cfg(target_os = "macos")]
     {
@@ -1339,12 +1343,14 @@ fn open_new_window() -> std::io::Result<()> {
                 .arg("-n")
                 .arg(bundle)
                 .args(["--args", NEW_WINDOW_ARG])
+                .args(paths)
                 .spawn()
                 .map(|_| ());
         }
     }
     std::process::Command::new(exe)
         .arg(NEW_WINDOW_ARG)
+        .args(paths)
         .spawn()
         .map(|_| ())
 }

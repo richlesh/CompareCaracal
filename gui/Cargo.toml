@@ -68,6 +68,7 @@ name = "CompareCaracal"
 slug = "comparecaracal"
 bundle_id = "com.comparecaracal.gui"
 cli = "comparecaracal"
+info_plist_extra = "packaging/Info-extra.plist"
 
 [package.metadata.deb]
 section = "utils"

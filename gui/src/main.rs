@@ -15,6 +15,8 @@ mod license;
 mod license_mgr;
 #[cfg(target_os = "macos")]
 mod menu_macos;
+#[cfg(target_os = "macos")]
+mod open_macos;
 mod selection;
 
 // The OS accent colors and font size come from GlowingCatRustKit.

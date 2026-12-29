@@ -9,7 +9,7 @@ and Settings) along with the licensing, theming, and packaging machinery. The
 compare, diff, merge and sync logic lives in a UI-free `core` crate that the
 GUI and the command-line tool share.
 
-Version: 1.1.0
+Version: 1.1.2
 
 Platforms: Linux (x64, arm64), Windows (x64, arm64) and macOS (arm64).
 
@@ -104,7 +104,8 @@ failed), `2` error. `sync` asks for confirmation unless `--yes` or `--dry-run`
 is given, and refuses to change files when it has no terminal to ask on.
 
 The GUI also accepts two paths: `comparecaracal-gui <left> <right>` compares two
-folders or opens the diff for two files.
+folders or opens the diff for two files. On macOS, dropping two folders or two
+files on the app icon (Dock or Finder) does the same.
 
 ## Workspace layout
 
