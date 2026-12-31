@@ -398,6 +398,18 @@ Click **Save** to apply or **Cancel** to discard. Invalid values are reported in
 
 *Sample data: open Settings with the Dark theme and scroll so the highlight colors are visible.*
 
+### Comparing from the File Manager
+
+You can compare two items without opening CompareCaracal first.
+
+**macOS:** choose **File > Install Finder Quick Action…** once. Then select two files or two folders in Finder, right-click, and choose **Quick Actions > Compare with CompareCaracal**. If the action is not listed, enable it in System Settings > Privacy & Security > Extensions > Finder. **File > Remove Finder Quick Action** takes it away. Any selection other than two items shows a notification.
+
+**Windows:** the installer's Explorer option adds **Select Left to Compare** and **Compare with Selected** to the right-click menu of files and folders (under **Show more options** on Windows 11). Right-click the first item and choose Select Left to Compare, then right-click the second and choose Compare with Selected.
+
+**Linux:** run `packaging/linux/install-linux.sh` from the source tree. Nautilus (with nautilus-python), Dolphin, Nemo and Thunar then offer **Compare with CompareCaracal** when two items are selected, and **Select Left to Compare** / **Compare with Selected** for one item at a time.
+
+The same two-step selection is available from a terminal: `comparecaracal pick <path>` remembers the left item, and `comparecaracal pick --compare <path>` opens the comparison.
+
 ### The Command-Line Tool
 
 The `comparecaracal` tool uses the same engine as the window, without a GUI. Use it in scripts and scheduled jobs.
@@ -417,6 +429,9 @@ comparecaracal sync <left> <right>
                        [--dry-run] [--yes] [--permanent]
 comparecaracal merge3 <base> <left> <right> [-o out]
                        [--on-conflict markers|left|right|both|base]
+comparecaracal pick [--compare] <path>
+comparecaracal pick --clear
+comparecaracal quick-action install|uninstall
 comparecaracal clear-cache
 ```
 

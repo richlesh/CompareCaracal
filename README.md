@@ -98,6 +98,8 @@ comparecaracal sync <left> <right> --sync mirror-ltr|mirror-rtl|update-ltr|updat
                        [--dry-run] [--yes] [--permanent]
 comparecaracal merge3 <base> <left> <right> [-o out]
                        [--on-conflict markers|left|right|both|base]
+comparecaracal pick [--compare] <path>       comparecaracal pick --clear
+comparecaracal quick-action install|uninstall    (macOS Finder Quick Action)
 ```
 
 `merge3` exits 0 when the merge is clean, 1 when conflicts remain (written as
@@ -114,6 +116,40 @@ is given, and refuses to change files when it has no terminal to ask on.
 The GUI also accepts two paths: `comparecaracal-gui <left> <right>` compares two
 folders or opens the diff for two files. On macOS, dropping two folders or two
 files on the app icon (Dock or Finder) does the same.
+
+## Right-click compare (file manager integration)
+
+Select two files or two folders and compare them from the file manager.
+
+- **macOS**: a Finder Quick Action, `Compare with CompareCaracal`. Install it
+  from **File > Install Finder Quick Action…** (remove it with **File > Remove
+  Finder Quick Action**), with `comparecaracal quick-action install`, or by
+  running `packaging/macos/install-quick-action.sh`. It is copied to
+  `~/Library/Services`; then right-click two selected items > **Quick Actions**.
+  It runs `open -n -a CompareCaracal --args <a> <b>`, and shows a notification
+  for any other number of items. The workflow lives in
+  `packaging/macos/Compare with CompareCaracal.workflow` and is embedded in the
+  app, so installing does not depend on how the app was packaged. A Quick Action
+  was chosen over an `NSServices`/`NSMessage` entry in the app's own Info.plist
+  because that needs a service provider object registered at run time inside
+  the (signed) app, only works after Launch Services re-reads the bundle, and
+  would need the app's code to change for every wording tweak; the workflow is
+  plain files that survive re-signing.
+- **Windows**: the installer's Explorer integration task adds **Select Left to
+  Compare** and **Compare with Selected** for files and folders (Explorer
+  sends one item per verb, so the first item is remembered in
+  `%LOCALAPPDATA%\CompareCaracal\pick.txt`), next to Open With. On Windows 11
+  they are under **Show more options**.
+- **Linux**: `packaging/linux/install-linux.sh` installs actions for Nautilus
+  (needs nautilus-python), Dolphin, Nemo and Thunar. With two items selected,
+  **Compare with CompareCaracal** opens both; with one item selected,
+  **Select Left to Compare** then **Compare with Selected** works across
+  folders. `install-linux.sh --uninstall` removes them.
+
+`comparecaracal pick <path>` remembers a left item; `comparecaracal pick
+--compare <path>` compares it with `<path>` in the GUI (or remembers `<path>`
+when nothing is remembered); `pick --clear` forgets it. The Windows and Linux
+integrations have not been tried on those systems yet.
 
 ## Workspace layout
 
