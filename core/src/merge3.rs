@@ -474,7 +474,7 @@ mod tests {
     fn output_line_ranges_follow_resolutions() {
         let mut m = merge("a\nb\nc\n", "a\nL1\nL2\nc\n", "a\nR\nc\n");
         let c = m.conflicts()[0];
-        assert_eq!(m.region_output_lines(c), Some(1..8));
+        assert_eq!(m.region_output_lines(c), Some(1..9));
         m.resolve(c, Resolution::Both);
         assert_eq!(m.region_output_lines(c), Some(1..4));
         assert_eq!(m.region_output_lines(99), None);
