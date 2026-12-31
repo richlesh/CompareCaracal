@@ -282,8 +282,15 @@ fn cmd_pick(a: PickArgs) -> Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     };
-    let path =
-        std::fs::canonicalize(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    // Not canonicalize: on Windows that yields `\\?\` paths.
+    if path.symlink_metadata().is_err() {
+        bail!("cannot read {}", path.display());
+    }
+    let path = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()?.join(path)
+    };
     if !a.compare {
         pick::select_left(&state, &path)?;
         println!("left: {}", path.display());
