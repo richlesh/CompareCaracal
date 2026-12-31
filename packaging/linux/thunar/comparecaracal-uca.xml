@@ -1,0 +1,42 @@
+<action>
+	<icon>comparecaracal</icon>
+	<name>Compare with CompareCaracal</name>
+	<unique-id>comparecaracal-compare-1700000000000001</unique-id>
+	<command>comparecaracal-gui %F</command>
+	<description>Compare the two selected files or folders</description>
+	<patterns>*</patterns>
+	<directories/>
+	<audio-files/>
+	<image-files/>
+	<other-files/>
+	<text-files/>
+	<video-files/>
+</action>
+<action>
+	<icon>comparecaracal</icon>
+	<name>Select Left to Compare</name>
+	<unique-id>comparecaracal-selectleft-1700000000000002</unique-id>
+	<command>comparecaracal pick %f</command>
+	<description>Remember this item, then use Compare with Selected on another one</description>
+	<patterns>*</patterns>
+	<directories/>
+	<audio-files/>
+	<image-files/>
+	<other-files/>
+	<text-files/>
+	<video-files/>
+</action>
+<action>
+	<icon>comparecaracal</icon>
+	<name>Compare with Selected</name>
+	<unique-id>comparecaracal-comparewith-1700000000000003</unique-id>
+	<command>comparecaracal pick --compare %f</command>
+	<description>Compare this item with the one remembered by Select Left to Compare</description>
+	<patterns>*</patterns>
+	<directories/>
+	<audio-files/>
+	<image-files/>
+	<other-files/>
+	<text-files/>
+	<video-files/>
+</action>

@@ -1,0 +1,9 @@
+[Nemo Action]
+Name=Select Left to Compare
+Comment=Remember this item, then use Compare with Selected on another one
+Exec=comparecaracal pick %F
+Icon-Name=comparecaracal
+Selection=s
+Extensions=any;
+Quote=double
+Dependencies=comparecaracal;
