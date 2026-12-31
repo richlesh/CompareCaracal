@@ -52,3 +52,47 @@ Worktree: `$KIROCREW_SCRATCH/cc-120` (/Users/rich/.kiro/crew/scratch/8c91e018/cc
 Built with `cargo build --workspace`; `cargo test --workspace` and `cargo clippy --workspace` clean.
 Untested (needs a screen / OS): horizontal scroll bar drag, wheel and sync; Dock/Finder drops and Open With; Windows Explorer verb (`%1 %2` with MultiSelectModel=Player); Linux file-manager Open With; the merge window UI (core logic is unit tested). Not done: Finder Services entry, CLI merge3, Windows per-item-process fallback.
 Root cause note for bug 2: in-app drop and startup arg paths already called the compare; the likely failure was the macOS open event path (one-by-one events / start before event loop), so startup compare is now deferred 50 ms and events are collected 400 ms.
+
+---
+
+# Round 2: Quick Actions
+
+## Goal (user's exact requirements)
+Follow-up on branch `1.2.0` (worktree `cc-r2`), no new branch. Add a macOS Finder Quick Action to compare selected folders/files, and similar actions for Windows and Linux.
+- (a) macOS: `Compare with CompareCaracal.workflow` (Automator bundle; Info.plist NSServices with NSSendFileTypes public.item / public.folder; document.wflow shell script: exactly two items -> open CompareCaracal with both, other counts -> notification/dialog). Install to ~/Library/Services; ship in `packaging/` with install script, in-app "Install Finder Quick Action..." menu item (and uninstall). `plutil -lint`. Evaluate an NSServices/NSMessage entry in the app's own Info.plist; pick one and document why.
+- (b) Windows: Explorer context-menu entries for files and folders (IExplorerCommand only if feasible, else classic verbs in the Inno script) with two-step "Select Left to compare" / "Compare with selected", state in %LOCALAPPDATA%\CompareCaracal or via CLI `comparecaracal pick`.
+- (c) Linux: Nautilus (nautilus-python), Dolphin (ServiceMenus .desktop), Nemo (.nemo_action), Thunar (custom action XML) with install script, same CLI.
+- Shared CLI helper `comparecaracal pick <path>` (remembers first selection, opens GUI on second) with unit tests. README + UserGuide. Test what can run here; flag Windows/Linux untested. No signing/notarizing.
+
+## Current state
+- Branch 1.2.0 at 25a71a2 (version 1.2.0). `core/src/collect.rs` PathCollector (400 ms). GUI accepts two path args; macOS `open_new_window` uses `open -n <bundle> --args --new-window paths`. CLI at `Contents/Resources/bin/comparecaracal` in the app. Packaging: `packaging/Info-extra.plist`, `comparecaracal.desktop`, `windows/comparecaracal.iss` (Open With verb with MultiSelectModel=Player). macOS menu is native muda (`gui/src/menu_macos.rs`); `core` already depends on `dirs`.
+- Main checkout has an untracked PLAN_Merge.md identical to the branch's committed one; it is overwritten at the end.
+
+## Design decisions
+- Pick logic lives in `core/src/pick.rs` (pure state machine + file storage, tested). CLI: `pick <path>` stores the left item; `pick --compare <path>` compares stored left with <path> (opens the GUI, clears state), or stores <path> when nothing is stored; `pick --clear`. State file: `COMPARECARACAL_PICK_FILE` or `<data_local_dir>/CompareCaracal/pick.txt` (= %LOCALAPPDATA%\CompareCaracal on Windows). A stored left that no longer exists is discarded.
+- GUI launch from CLI: sibling `comparecaracal-gui`, else macOS app bundle via `open -n`, else PATH.
+- macOS: Automator Quick Action workflow, not an app NSServices/NSMessage entry. Reasons: the app-side service needs an Objective-C service provider registered at runtime (objc2 class, NSRegisterServicesProvider), appears only after launch/pbs refresh of a signed bundle and needs the app running or launchable per service; the workflow is plain files, appears under Finder Quick Actions and Services, works without the app running, survives re-signing and can be installed/removed by a user-level copy. Script uses `open -n -a CompareCaracal --args a b` (new instance, so argv is delivered even if running). The workflow files are also embedded in the binary (`include_str!`) so the in-app menu item does not depend on the kit's bundle script shipping them; `core/src/quickaction.rs` writes/removes them (testable with a temp dir).
+- Windows: classic verbs (IExplorerCommand needs a COM DLL, a new crate and MSIX/sparse package identity on Win11; not feasible untested). Verbs under `*\shell` and `Directory\shell` (`CompareCaracalSelectLeft`, `CompareCaracalCompare`) calling `comparecaracal.exe pick` through the GUI-subsystem-free CLI... the CLI is a console app and would flash a window; use `cmd`-less approach: add `--quiet` and accept the brief console flash (shortcut noted). Existing "Open With" verb stays.
+- Linux: all four file managers call the CLI (`comparecaracal pick` / `comparecaracal-gui %F` for two selected).
+
+## Task checklist
+- [x] Plan appended
+- [ ] core: pick module + tests
+- [ ] cli: `pick` subcommand + integration tests
+- [ ] core: quickaction module (macOS workflow files, install/uninstall) + tests
+- [ ] packaging/macos: workflow bundle, install/uninstall scripts, plutil -lint
+- [ ] gui: macOS File menu items Install / Remove Finder Quick Action
+- [ ] packaging/windows: Inno verbs
+- [ ] packaging/linux: nautilus, dolphin, nemo, thunar + install script
+- [ ] README + UserGuide
+- [ ] cargo test --workspace, clippy, fmt; final PLAN copied back
+
+## Verification
+plutil -lint, `bash -n`/shellcheck if present, cargo test/clippy/fmt, a manual `pick` run in a temp dir with a stub GUI. Untested: Windows verbs, all Linux file managers, Finder rendering of the Quick Action, the menu item click.
+
+## Risks
+- document.wflow hand-written (no Automator here); structure copied from known Automator output but unverified in Finder.
+- Windows CLI is a console app (brief console window flash).
+
+## Restart notes
+Worktree `$KIROCREW_SCRATCH/cc-r2` (/Users/rich/.kiro/crew/scratch/8c91e018/cc-r2), branch `1.2.0`. Build `cargo build --workspace`, test `cargo test --workspace`.
