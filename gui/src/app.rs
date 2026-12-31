@@ -2458,6 +2458,7 @@ fn recompute_diff(win: &TextDiffWindow, state: &Rc<RefCell<DiffState>>) {
             .map(|(i, r)| to_diff_row(r, hunk_at.get(&i).copied().unwrap_or(-1)))
             .collect();
         win.set_diff_count(diff.hunks.len() as i32);
+        win.set_max_cols(max_cols(&rows));
         win.set_status(SharedString::from(if diff.is_identical() {
             "The files are identical.".to_string()
         } else {
@@ -2470,6 +2471,14 @@ fn recompute_diff(win: &TextDiffWindow, state: &Rc<RefCell<DiffState>>) {
         st.diff = diff;
     }
     refresh_diff_flags(win, state);
+}
+
+/// Characters in the longest line of the rows; sets the horizontal scroll range.
+fn max_cols(rows: &[DiffRow]) -> i32 {
+    rows.iter()
+        .map(|r| r.left_text.chars().count().max(r.right_text.chars().count()))
+        .max()
+        .unwrap_or(0) as i32
 }
 
 fn step_hunk(win: &TextDiffWindow, state: &Rc<RefCell<DiffState>>, forward: bool) {
@@ -4276,6 +4285,28 @@ fn load_app_icon() -> Option<slint::Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_files_or_two_folders_compare_on_open() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (f1, f2) = (dir.join("Cargo.toml"), dir.join("build.rs"));
+        let src = dir.join("src");
+        assert!(compare_on_open(&f1, &f2));
+        assert!(compare_on_open(dir, &src));
+        assert!(!compare_on_open(&f1, &src));
+        assert!(!compare_on_open(&f1, &dir.join("missing")));
+    }
+
+    #[test]
+    fn longest_line_sets_scroll_width() {
+        let row = |l: &str, r: &str| DiffRow {
+            left_text: l.into(),
+            right_text: r.into(),
+            ..Default::default()
+        };
+        assert_eq!(max_cols(&[]), 0);
+        assert_eq!(max_cols(&[row("abc", "abcdef"), row("héllo wörld", "")]), 11);
+    }
 
     #[test]
     fn bytes_are_humanized() {
