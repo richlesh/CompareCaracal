@@ -277,13 +277,13 @@ impl Merge3 {
     /// The first conflict after region `from`, if any. Pass `None` to start at the top.
     pub fn next_conflict(&self, from: Option<usize>) -> Option<usize> {
         let c = self.conflicts();
-        c.into_iter().find(|&i| from.is_none_or(|f| i > f))
+        c.into_iter().find(|&i| from.map_or(true, |f| i > f))
     }
 
     /// The last conflict before region `from`, if any.
     pub fn prev_conflict(&self, from: Option<usize>) -> Option<usize> {
         let c = self.conflicts();
-        c.into_iter().rev().find(|&i| from.is_none_or(|f| i < f))
+        c.into_iter().rev().find(|&i| from.map_or(true, |f| i < f))
     }
 
     /// Set how a changed region is written. Returns false for a stable region
