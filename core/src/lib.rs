@@ -11,6 +11,8 @@ pub mod hash;
 pub mod hashcache;
 pub mod merge;
 pub mod merge3;
+pub mod pick;
+pub mod quickaction;
 pub mod scan;
 pub mod sync;
 pub mod textdiff;
