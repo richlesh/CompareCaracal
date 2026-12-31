@@ -32,6 +32,8 @@ const ID_NEW: &str = "file.new";
 const ID_COMPARE: &str = "file.compare";
 const ID_SYNC: &str = "file.sync";
 const ID_MERGE3: &str = "file.merge3";
+const ID_QA_INSTALL: &str = "file.quickaction.install";
+const ID_QA_REMOVE: &str = "file.quickaction.remove";
 // Recents items are "recent.<index>"; "recent.clear" empties the list.
 const ID_RECENT_PREFIX: &str = "recent.";
 
@@ -101,6 +103,9 @@ pub fn install(window: &MainWindow) -> Menu {
         )),
     );
     let merge3_item = MenuItem::with_id(ID_MERGE3, "Merge Three Files…", true, None);
+    let qa_install_item =
+        MenuItem::with_id(ID_QA_INSTALL, "Install Finder Quick Action…", true, None);
+    let qa_remove_item = MenuItem::with_id(ID_QA_REMOVE, "Remove Finder Quick Action", true, None);
     let recents_menu = Submenu::new("Recents", true);
     RECENTS.with(|r| *r.borrow_mut() = Some(recents_menu.clone()));
     // After the App menu, before Edit.
@@ -113,6 +118,9 @@ pub fn install(window: &MainWindow) -> Menu {
             &sync_item,
             &merge3_item,
             &recents_menu,
+            &PredefinedMenuItem::separator(),
+            &qa_install_item,
+            &qa_remove_item,
             &PredefinedMenuItem::separator(),
             &PredefinedMenuItem::close_window(None),
         ])
@@ -176,6 +184,44 @@ fn dispatch(window: &MainWindow, id: &MenuId) {
         ID_COMPARE => window.invoke_compare(),
         ID_SYNC => window.invoke_open_sync(),
         ID_MERGE3 => window.invoke_open_merge3(),
+        ID_QA_INSTALL => quick_action_dialog(true),
+        ID_QA_REMOVE => quick_action_dialog(false),
         _ => {}
     }
+}
+
+/// File > Install / Remove Finder Quick Action: copy the workflow into
+/// `~/Library/Services` (or delete it) and tell the user what happened.
+fn quick_action_dialog(install: bool) {
+    use comparecaracal_core::quickaction;
+    let result = match quickaction::services_dir() {
+        None => Err("no home folder".to_string()),
+        Some(dir) if install => quickaction::install(&dir)
+            .map(|_| {
+                "Installed. In Finder, select two files or two folders, right-click and choose \
+                 Quick Actions > Compare with CompareCaracal. If it is not listed, enable it in \
+                 System Settings > Privacy & Security > Extensions > Finder."
+                    .to_string()
+            })
+            .map_err(|e| e.to_string()),
+        Some(dir) => quickaction::uninstall(&dir)
+            .map(|was| {
+                if was {
+                    "The Quick Action was removed."
+                } else {
+                    "The Quick Action was not installed."
+                }
+                .to_string()
+            })
+            .map_err(|e| e.to_string()),
+    };
+    let (level, text) = match result {
+        Ok(t) => (rfd::MessageLevel::Info, t),
+        Err(e) => (rfd::MessageLevel::Error, format!("Failed: {e}")),
+    };
+    rfd::MessageDialog::new()
+        .set_level(level)
+        .set_title("Finder Quick Action")
+        .set_description(text)
+        .show();
 }
