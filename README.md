@@ -96,7 +96,12 @@ comparecaracal diff <left-file> <right-file> [--ignore-space exact|trim|all]
                        [--ignore-case] [--context N]
 comparecaracal sync <left> <right> --sync mirror-ltr|mirror-rtl|update-ltr|update-rtl|two-way
                        [--dry-run] [--yes] [--permanent]
+comparecaracal merge3 <base> <left> <right> [-o out]
+                       [--on-conflict markers|left|right|both|base]
 ```
+
+`merge3` exits 0 when the merge is clean, 1 when conflicts remain (written as
+conflict markers) and 2 on error.
 
 `--mode hash` remembers hashes between runs; `--no-cache` turns that off and
 `comparecaracal clear-cache` forgets them. `COMPARECARACAL_CACHE_DB` moves the

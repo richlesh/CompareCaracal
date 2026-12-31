@@ -32,7 +32,7 @@ Build and test the Rust workspace; GUI behaviours that cannot be driven on scree
 - [ ] launch: local launcher (dropped: the kit launcher already collects an openURLs batch; the GUI now also completes a single-path start from a late open event)
 - [x] packaging: plist, desktop, Inno Setup
 - [x] gui: 3-way merge window + menu item
-- [ ] cli: `merge3` subcommand (skipped, optional)
+- [x] cli: `merge3` subcommand (added after the first round)
 - [x] docs: README, UserGuide
 - [x] version bump 1.2.0 (own commit)
 - [x] cargo build / test / clippy; final PLAN copied back

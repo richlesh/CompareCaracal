@@ -172,3 +172,62 @@ fn hash_mode_remembers_hashes_and_clear_cache_forgets_them() {
         .unwrap();
     assert!(!db2.exists());
 }
+
+#[test]
+fn merge3_clean_conflict_and_resolution() {
+    let d = tempfile::tempdir().unwrap();
+    let w = |n: &str, t: &str| {
+        let p = d.path().join(n);
+        fs::write(&p, t).unwrap();
+        p
+    };
+    let base = w("base", "a\nb\nc\nd\ne\n");
+    let left = w("left", "A\nb\nc\nd\ne\n");
+    let right = w("right", "a\nb\nc\nd\nE\n");
+    let s = bin()
+        .arg("merge3")
+        .arg(&base)
+        .arg(&left)
+        .arg(&right)
+        .output()
+        .unwrap();
+    assert_eq!(
+        s.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&s.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&s.stdout), "A\nb\nc\nd\nE\n");
+
+    let right2 = w("right2", "X\nb\nc\nd\ne\n");
+    let s = bin()
+        .arg("merge3")
+        .arg(&base)
+        .arg(&left)
+        .arg(&right2)
+        .output()
+        .unwrap();
+    assert_eq!(s.status.code(), Some(1));
+    let out = String::from_utf8_lossy(&s.stdout);
+    assert!(
+        out.contains("<<<<<<< left") && out.contains(">>>>>>> right"),
+        "{out}"
+    );
+
+    let o = d.path().join("out");
+    let s = bin()
+        .args(["merge3", "--on-conflict", "right", "-o"])
+        .arg(&o)
+        .arg(&base)
+        .arg(&left)
+        .arg(&right2)
+        .output()
+        .unwrap();
+    assert_eq!(
+        s.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&s.stderr)
+    );
+    assert_eq!(fs::read_to_string(&o).unwrap(), "X\nb\nc\nd\ne\n");
+}

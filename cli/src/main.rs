@@ -1,7 +1,7 @@
 //! `comparecaracal`: command-line folder compare, file diff and sync.
 //!
 //! Exit status: 0 = no differences, 1 = differences found (or, for `sync`,
-//! some actions failed), 2 = error.
+//! some actions failed; for `merge3`, conflicts left unresolved), 2 = error.
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -41,6 +41,8 @@ enum Cmd {
     Diff(DiffArgs),
     /// Synchronize two folders.
     Sync(SyncArgs),
+    /// Three-way merge of two edited text files against their common base.
+    Merge3(Merge3Args),
     /// Delete every hash remembered for `--mode hash`.
     ClearCache,
 }
@@ -122,6 +124,36 @@ struct DiffArgs {
     /// Lines of unchanged context around each difference.
     #[arg(long, default_value_t = 3)]
     context: usize,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ConflictArg {
+    /// Write `<<<<<<<` / `|||||||` / `=======` / `>>>>>>>` markers and exit 1.
+    Markers,
+    /// Take the left version of every conflict.
+    Left,
+    /// Take the right version of every conflict.
+    Right,
+    /// Take the left lines, then the right lines.
+    Both,
+    /// Take the base version of every conflict.
+    Base,
+}
+
+#[derive(Args)]
+struct Merge3Args {
+    /// The common ancestor.
+    base: PathBuf,
+    /// Your version.
+    left: PathBuf,
+    /// The other version.
+    right: PathBuf,
+    /// Write the result here (atomically) instead of standard output.
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// What to do with changes that conflict.
+    #[arg(long, value_enum, default_value = "markers")]
+    on_conflict: ConflictArg,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -390,6 +422,43 @@ fn describe(a: &Action) -> String {
     }
 }
 
+fn cmd_merge3(a: Merge3Args) -> Result<ExitCode> {
+    use comparecaracal_core::merge3::{Merge3, Resolution};
+    let (b, l, r) = (
+        read_text(&a.base)?,
+        read_text(&a.left)?,
+        read_text(&a.right)?,
+    );
+    let mut m = Merge3::new(&b, &l, &r);
+    let total = m.conflicts().len();
+    let how = match a.on_conflict {
+        ConflictArg::Markers => None,
+        ConflictArg::Left => Some(Resolution::Left),
+        ConflictArg::Right => Some(Resolution::Right),
+        ConflictArg::Both => Some(Resolution::Both),
+        ConflictArg::Base => Some(Resolution::Base),
+    };
+    if let Some(how) = how {
+        m.resolve_all_unresolved(how);
+    }
+    let left_over = m.unresolved_count();
+    let text = m.merged_text();
+    match &a.output {
+        Some(p) => comparecaracal_core::merge::save_text(p, &text)
+            .map_err(|e| anyhow::anyhow!("writing {}: {e}", p.display()))?,
+        None => std::io::stdout().write_all(text.as_bytes())?,
+    }
+    if left_over > 0 {
+        eprintln!("{left_over} conflict(s) left unresolved (conflict markers written)");
+        Ok(ExitCode::from(1))
+    } else {
+        if total > 0 {
+            eprintln!("{total} conflict(s) resolved automatically");
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
 fn cmd_sync(a: SyncArgs) -> Result<ExitCode> {
     let mode = match a.sync {
         SyncArg::MirrorLtr => SyncMode::Mirror { from: Side::Left },
@@ -465,6 +534,7 @@ fn main() -> ExitCode {
         Cmd::Compare(a) => cmd_compare(a),
         Cmd::Diff(a) => cmd_diff(a),
         Cmd::Sync(a) => cmd_sync(a),
+        Cmd::Merge3(a) => cmd_merge3(a),
         Cmd::ClearCache => cmd_clear_cache(),
     };
     match r {

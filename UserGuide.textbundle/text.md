@@ -415,6 +415,8 @@ comparecaracal sync <left> <right>
                        --sync mirror-ltr|mirror-rtl|update-ltr|update-rtl|two-way
                        [same options as compare]
                        [--dry-run] [--yes] [--permanent]
+comparecaracal merge3 <base> <left> <right> [-o out]
+                       [--on-conflict markers|left|right|both|base]
 comparecaracal clear-cache
 ```
 
