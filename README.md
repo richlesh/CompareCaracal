@@ -65,6 +65,9 @@ Platforms: Linux (x64, arm64), Windows (x64, arm64) and macOS (arm64).
   character-level highlights inside changed lines, synchronized scrolling, and
   Previous / Next Difference. Options to ignore leading/trailing or all
   whitespace and letter case.
+- **Three-way merge** — File > Merge Three Files…: base + left + right (diff3 style), conflict navigation, take left / right / both / base, an editable merged output and save. Logic in `core/src/merge3.rs`.
+- **Open With two items** — dropping or opening two files or two folders starts the compare at once; Linux `.desktop` (`%F`, `inode/directory`), Windows installer right-click verb and macOS document types are included.
+- **Horizontal scrolling** in the text diff window, both panes together.
 - **Merge** — copy a single difference left or right with the `»` / `«` buttons,
   then Save Left / Save Right. Undo is available, and closing a window with
   unsaved changes asks first. Line endings and the final newline of the

@@ -57,6 +57,8 @@ To try the program with sample data, compare two copies of a folder of text file
 
 You can start the program with two paths: `comparecaracal-gui <left> <right>`. Two folders are compared immediately; two files open the text diff window. On macOS you can also use Open With (the launcher forwards the paths to the running app).
 
+**Dropping or opening two items.** Dropping two files or two folders on the app icon, on the window, or opening them with the OS **Open With CompareCaracal** command starts the compare at once. Select two files (or two folders) in the file manager, then choose **Open With > CompareCaracal** (Finder, Linux file managers) or **Open With CompareCaracal** in the Explorer right-click menu (offered by the Windows installer as an optional task). Items that the system delivers one at a time are collected for a fraction of a second and compared together.
+
 ---
 
 ## The Main Window
@@ -303,7 +305,7 @@ The window title shows the two file names. The top bar contains:
 | **Undo** | Reverses the last merge step. |
 | **Save Left** / **Save Right** | Writes the edited text for that side. Enabled only when that side has unsaved changes. |
 
-Two panes show the left file and the right file with line numbers. Added, removed and changed lines are colored, and inside a changed line the individual characters that differ are highlighted using the **Changed text** color. The two panes scroll together. The status text under the panes describes the current state.
+Two panes show the left file and the right file with line numbers. Added, removed and changed lines are colored, and inside a changed line the individual characters that differ are highlighted using the **Changed text** color. The two panes scroll together. When a line is wider than a pane, a horizontal scroll bar appears under the panes; it scrolls both panes at once (a sideways trackpad or wheel gesture works too), and the line numbers stay in place. The status text under the panes describes the current state.
 
 Limits and safeguards:
 
@@ -329,6 +331,15 @@ After saving, the main window's comparison picks up the new state of the file.
 ![Merging a difference – suggested file: assets/merge_diff.png](assets/merge_diff.png)
 
 *Sample data: the same diff as above, after clicking » on one block so that Save Right is enabled and Undo is active.*
+
+### Merging Three Files
+
+Choose **File > Merge Three Files…**. The left and right files come from the main window's paths when both are files; otherwise you are asked for them. You are then asked for the **base**, the common ancestor of both. The merge window lists every change; conflicts (both sides changed the same lines differently) are marked until you decide them.
+
+- **Previous Conflict** / **Next Conflict** move through the conflicts and scroll the output to them.
+- **Take Left**, **Take Right**, **Take Both** (left then right) and **Take Base** decide the selected change. Changes made on one side only, or identically on both, are applied automatically.
+- The **Merged output** pane is editable. After a manual edit the Take buttons are off, because they would replace your edit; **Discard Manual Edits** returns to the Take choices.
+- **Save Merged…** writes the output. It refuses while conflicts remain unresolved, unless you edited the output by hand. Unresolved conflicts appear in the output between `<<<<<<< left`, `||||||| base`, `=======` and `>>>>>>> right` lines.
 
 ### Synchronize
 
