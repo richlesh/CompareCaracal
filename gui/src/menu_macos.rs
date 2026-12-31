@@ -31,6 +31,7 @@ use std::cell::RefCell;
 const ID_NEW: &str = "file.new";
 const ID_COMPARE: &str = "file.compare";
 const ID_SYNC: &str = "file.sync";
+const ID_MERGE3: &str = "file.merge3";
 // Recents items are "recent.<index>"; "recent.clear" empties the list.
 const ID_RECENT_PREFIX: &str = "recent.";
 
@@ -99,6 +100,7 @@ pub fn install(window: &MainWindow) -> Menu {
             Code::KeyS,
         )),
     );
+    let merge3_item = MenuItem::with_id(ID_MERGE3, "Merge Three Files…", true, None);
     let recents_menu = Submenu::new("Recents", true);
     RECENTS.with(|r| *r.borrow_mut() = Some(recents_menu.clone()));
     // After the App menu, before Edit.
@@ -109,6 +111,7 @@ pub fn install(window: &MainWindow) -> Menu {
             &PredefinedMenuItem::separator(),
             &compare_item,
             &sync_item,
+            &merge3_item,
             &recents_menu,
             &PredefinedMenuItem::separator(),
             &PredefinedMenuItem::close_window(None),
@@ -172,6 +175,7 @@ fn dispatch(window: &MainWindow, id: &MenuId) {
         ID_NEW => window.invoke_new_window(),
         ID_COMPARE => window.invoke_compare(),
         ID_SYNC => window.invoke_open_sync(),
+        ID_MERGE3 => window.invoke_open_merge3(),
         _ => {}
     }
 }
