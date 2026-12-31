@@ -309,6 +309,23 @@ impl Merge3 {
         }
     }
 
+    /// Line numbers (0-based) that region `idx` occupies in [`merged_lines`].
+    pub fn region_output_lines(&self, idx: usize) -> Option<Range<usize>> {
+        let mut start = 0;
+        for (i, r) in self.regions.iter().enumerate() {
+            let one = Merge3 {
+                regions: vec![r.clone()],
+                style: String::new(),
+            };
+            let n = one.merged_lines().len();
+            if i == idx {
+                return Some(start..start + n);
+            }
+            start += n;
+        }
+        None
+    }
+
     /// Lines of the merged output. Unresolved conflicts are written between
     /// `<<<<<<<`, `|||||||`, `=======` and `>>>>>>>` marker lines.
     pub fn merged_lines(&self) -> Vec<String> {
@@ -451,6 +468,16 @@ mod tests {
         assert_eq!(m.next_conflict(Some(c[1])), None);
         assert_eq!(m.prev_conflict(Some(c[1])), Some(c[0]));
         assert_eq!(m.prev_conflict(Some(c[0])), None);
+    }
+
+    #[test]
+    fn output_line_ranges_follow_resolutions() {
+        let mut m = merge("a\nb\nc\n", "a\nL1\nL2\nc\n", "a\nR\nc\n");
+        let c = m.conflicts()[0];
+        assert_eq!(m.region_output_lines(c), Some(1..8));
+        m.resolve(c, Resolution::Both);
+        assert_eq!(m.region_output_lines(c), Some(1..4));
+        assert_eq!(m.region_output_lines(99), None);
     }
 
     #[test]
