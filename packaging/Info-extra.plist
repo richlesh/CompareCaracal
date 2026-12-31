@@ -1,7 +1,10 @@
     <!-- Folders and files may be dropped on the Dock or Finder icon. Two
          folders, or two files, open in a CompareCaracal window to compare.
          Alternate rank keeps CompareCaracal out of the way as a default
-         app; Viewer means it never modifies what is opened. -->
+         app; Viewer means it never modifies what is opened.
+         Selecting two items in Finder and choosing Open With sends them in one
+         open event, which the app compares. Events that arrive one by one are
+         combined by the app (see core/src/collect.rs). -->
     <key>CFBundleDocumentTypes</key>
     <array>
       <dict>

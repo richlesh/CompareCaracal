@@ -305,7 +305,9 @@ pub fn run() -> Result<(), slint::PlatformError> {
     }
     // Paths from the OS (command line, Open With, a drop on the icon) fill both
     // sides, and the compare then starts on its own.
-    args.retain(|a| !a.starts_with("-psn_"));
+    // Also drop the empty or unexpanded "%2" the Windows Explorer verb can pass
+    // when only one item is selected.
+    args.retain(|a| !a.starts_with("-psn_") && !a.trim().is_empty() && a != "%2");
     let start_paths: Option<(PathBuf, PathBuf)> = if let Some(a) = args.first() {
         window.set_left_path(SharedString::from(a.clone()));
         if let Some(b) = args.get(1) {

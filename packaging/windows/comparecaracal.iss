@@ -60,6 +60,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; \
   GroupDescription: "Additional shortcuts:"; Flags: unchecked
+Name: "shellmenu"; Description: "Add &Open With CompareCaracal to the Explorer right-click menu (select two files or two folders)"; \
+  GroupDescription: "Explorer integration:"
 Name: "addtopath"; Description: "Add the &command-line tool (comparecaracal) to PATH"; \
   GroupDescription: "Command line:"; Flags: unchecked
 
@@ -68,6 +70,26 @@ Source: "{#SourceDir}\{#GuiExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\{#CliExe}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Registry]
+; Explorer right-click verb for files and folders. With MultiSelectModel=Player
+; Explorer starts one process for a multi-selection and passes the items as
+; %1 and %2; the app compares the first two. Removed again on uninstall.
+Root: HKA; Subkey: "Software\Classes\*\shell\CompareCaracal"; ValueType: string; \
+  ValueData: "Open With {#AppName}"; Flags: uninsdeletekey; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\*\shell\CompareCaracal"; ValueType: string; \
+  ValueName: "Icon"; ValueData: """{app}\{#GuiExe}"""; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\*\shell\CompareCaracal"; ValueType: string; \
+  ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\*\shell\CompareCaracal\command"; ValueType: string; \
+  ValueData: """{app}\{#GuiExe}"" ""%1"" ""%2"""; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\CompareCaracal"; ValueType: string; \
+  ValueData: "Open With {#AppName}"; Flags: uninsdeletekey; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\CompareCaracal"; ValueType: string; \
+  ValueName: "Icon"; ValueData: """{app}\{#GuiExe}"""; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\CompareCaracal"; ValueType: string; \
+  ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\CompareCaracal\command"; ValueType: string; \
+  ValueData: """{app}\{#GuiExe}"" ""%1"" ""%2"""; Tasks: shellmenu
+
 ; Per-user PATH entry (only when the task is chosen and not already present).
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; \
   ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
