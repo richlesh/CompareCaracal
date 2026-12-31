@@ -43,8 +43,38 @@ enum Cmd {
     Sync(SyncArgs),
     /// Three-way merge of two edited text files against their common base.
     Merge3(Merge3Args),
+    /// Remember a first item, then compare it with a second one (file managers
+    /// that cannot pass two selected items at once).
+    Pick(PickArgs),
+    /// Install or remove the macOS Finder Quick Action.
+    QuickAction(QuickActionArgs),
     /// Delete every hash remembered for `--mode hash`.
     ClearCache,
+}
+
+#[derive(Args)]
+struct PickArgs {
+    /// The selected file or folder.
+    path: Option<PathBuf>,
+    /// Treat `path` as the second item: compare it with the remembered one and
+    /// open the GUI. Without a remembered item it is remembered instead.
+    #[arg(long, requires = "path")]
+    compare: bool,
+    /// Forget the remembered item.
+    #[arg(long, conflicts_with_all = ["path", "compare"])]
+    clear: bool,
+}
+
+#[derive(Args)]
+struct QuickActionArgs {
+    #[arg(value_enum)]
+    action: QuickActionOp,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum QuickActionOp {
+    Install,
+    Uninstall,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -234,6 +264,88 @@ fn open_cache() -> Option<Arc<dyn HashCache>> {
             None
         }
     }
+}
+
+fn cmd_pick(a: PickArgs) -> Result<ExitCode> {
+    use comparecaracal_core::pick::{self, PickOutcome};
+    let Some(state) = pick::default_state_file() else {
+        bail!("no place to remember the selection");
+    };
+    if a.clear {
+        pick::clear(&state)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let Some(path) = a.path else {
+        match pick::stored_left(&state) {
+            Some(p) => println!("left: {}", p.display()),
+            None => println!("nothing selected"),
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    let path =
+        std::fs::canonicalize(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    if !a.compare {
+        pick::select_left(&state, &path)?;
+        println!("left: {}", path.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    match pick::pick_second(&state, &path)? {
+        PickOutcome::Stored => println!("left: {} (now pick the second item)", path.display()),
+        PickOutcome::Compare { left, right } => open_gui(&left, &right)?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Open the GUI on two paths: the GUI next to this executable, the macOS app
+/// bundle this executable is inside, or `comparecaracal-gui` on PATH.
+fn open_gui(left: &Path, right: &Path) -> Result<()> {
+    use std::process::Command;
+    let gui_name = format!("comparecaracal-gui{}", std::env::consts::EXE_SUFFIX);
+    let exe = std::env::current_exe().ok();
+    let sibling = exe
+        .as_ref()
+        .and_then(|e| e.parent())
+        .map(|d| d.join(&gui_name))
+        .filter(|p| p.is_file());
+    let bundle = exe.as_ref().and_then(|e| {
+        e.ancestors()
+            .find(|p| p.extension().is_some_and(|x| x == "app"))
+    });
+    let mut cmd = match (sibling, bundle) {
+        (Some(gui), _) => Command::new(gui),
+        (None, Some(app)) if cfg!(target_os = "macos") => {
+            let mut c = Command::new("open");
+            c.arg("-n").arg(app).arg("--args");
+            c
+        }
+        _ => Command::new(&gui_name),
+    };
+    cmd.arg(left)
+        .arg(right)
+        .spawn()
+        .with_context(|| format!("cannot start {gui_name}"))?;
+    Ok(())
+}
+
+fn cmd_quick_action(a: QuickActionArgs) -> Result<ExitCode> {
+    use comparecaracal_core::quickaction;
+    let Some(dir) = quickaction::services_dir() else {
+        bail!("no home folder");
+    };
+    match a.action {
+        QuickActionOp::Install => {
+            let b = quickaction::install(&dir)?;
+            println!("installed {}", b.display());
+        }
+        QuickActionOp::Uninstall => {
+            if quickaction::uninstall(&dir)? {
+                println!("removed the Quick Action from {}", dir.display());
+            } else {
+                println!("the Quick Action was not installed");
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_clear_cache() -> Result<ExitCode> {
@@ -535,6 +647,8 @@ fn main() -> ExitCode {
         Cmd::Diff(a) => cmd_diff(a),
         Cmd::Sync(a) => cmd_sync(a),
         Cmd::Merge3(a) => cmd_merge3(a),
+        Cmd::Pick(a) => cmd_pick(a),
+        Cmd::QuickAction(a) => cmd_quick_action(a),
         Cmd::ClearCache => cmd_clear_cache(),
     };
     match r {

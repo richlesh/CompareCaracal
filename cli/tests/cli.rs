@@ -231,3 +231,38 @@ fn merge3_clean_conflict_and_resolution() {
     );
     assert_eq!(fs::read_to_string(&o).unwrap(), "X\nb\nc\nd\ne\n");
 }
+
+#[test]
+fn pick_remembers_first_item_and_clears() {
+    let d = tempfile::tempdir().unwrap();
+    let a = d.path().join("a.txt");
+    fs::write(&a, "a").unwrap();
+    let state = d.path().join("pick.txt");
+    let run = |args: &[&str]| {
+        bin()
+            .env("COMPARECARACAL_PICK_FILE", &state)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let o = run(&["pick", "--clear"]);
+    assert_eq!(o.status.code(), Some(0));
+    let o = run(&["pick", a.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(state.exists());
+    let o = run(&["pick"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("a.txt"));
+    // Picking the same item as second keeps it remembered and opens nothing.
+    let o = run(&["pick", "--compare", a.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("second item"));
+    let o = run(&["pick", "--clear"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(!state.exists());
+    let o = run(&[
+        "pick",
+        "--compare",
+        d.path().join("missing").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+}
