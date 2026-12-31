@@ -9,7 +9,7 @@ and Settings) along with the licensing, theming, and packaging machinery. The
 compare, diff, merge and sync logic lives in a UI-free `core` crate that the
 GUI and the command-line tool share.
 
-Version: 1.1.2
+Version: 1.2.0
 
 Platforms: Linux (x64, arm64), Windows (x64, arm64) and macOS (arm64).
 

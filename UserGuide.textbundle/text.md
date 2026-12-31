@@ -6,7 +6,7 @@
 
 # CompareCaracal User Guide
 
-**Version 1.1.0**
+**Version 1.2.0**
 
 CompareCaracal is a cross-platform folder and file compare, merge and synchronize utility for macOS, Windows and Linux. Compare two folders side by side, see at a glance what is the same, different or missing, open a line-by-line diff of any text file, copy individual differences from one side to the other, and synchronize two folders with a preview of every action before anything changes. The same engine is also available as a command-line tool.
 
