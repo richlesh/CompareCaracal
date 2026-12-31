@@ -303,20 +303,20 @@ pub fn run() -> Result<(), slint::PlatformError> {
         window.set_mode_index(c.settings.mode_index());
         window.set_view_mode(c.settings.view_mode_index());
     }
-    let mut start_compare = false;
-    let mut start_diff: Option<(PathBuf, PathBuf)> = None;
-    if let Some(a) = args.first() {
+    // Paths from the OS (command line, Open With, a drop on the icon) fill both
+    // sides, and the compare then starts on its own.
+    args.retain(|a| !a.starts_with("-psn_"));
+    let start_paths: Option<(PathBuf, PathBuf)> = if let Some(a) = args.first() {
         window.set_left_path(SharedString::from(a.clone()));
         if let Some(b) = args.get(1) {
             window.set_right_path(SharedString::from(b.clone()));
-            let (pa, pb) = (Path::new(a), Path::new(b));
-            if pa.is_file() && pb.is_file() {
-                start_diff = Some((pa.to_path_buf(), pb.to_path_buf()));
-            } else if pa.is_dir() && pb.is_dir() {
-                start_compare = true;
-            }
+            Some((clean_path(a), clean_path(b)))
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
 
     wire_callbacks(&window, &ctrl);
 
@@ -346,10 +346,24 @@ pub fn run() -> Result<(), slint::PlatformError> {
         show_nag(&ctrl, &window);
     }
 
-    if let Some((a, b)) = start_diff {
-        open_text_diff(&ctrl, &window, &a, &b);
-    } else if start_compare {
-        start_compare_run(&ctrl, &window, false);
+    // One path from the launcher: the second item of the same selection may
+    // still arrive as a separate open event (macOS).
+    if args.len() == 1 {
+        STARTUP_SINGLE.with(|c| {
+            *c.borrow_mut() = Some((window.as_weak(), ctrl.clone(), std::time::Instant::now()));
+        });
+    }
+    // Start once the event loop is running, so a window opened by the compare
+    // is not created before the main window is on screen.
+    if let Some((a, b)) = start_paths {
+        if compare_on_open(&a, &b) {
+            let (ctrl, weak) = (ctrl.clone(), window.as_weak());
+            slint::Timer::single_shot(Duration::from_millis(50), move || {
+                if let Some(w) = weak.upgrade() {
+                    start_compare_run(&ctrl, &w, false);
+                }
+            });
+        }
     }
 
     install_drag_and_drop(&window, &ctrl);
@@ -1125,6 +1139,48 @@ fn refresh_wanted(left: &str, right: &str, from_user: bool) -> bool {
         return false;
     }
     from_user || !(l.is_file() && r.is_file())
+}
+
+thread_local! {
+    /// The main window that was opened with a single path, and when.
+    static STARTUP_SINGLE: RefCell<Option<(slint::Weak<MainWindow>, Ctrl, std::time::Instant)>> =
+        const { RefCell::new(None) };
+}
+
+/// Paths from OS open events that arrive just after the app was launched with
+/// a single path belong to that same selection: put the next one on the empty
+/// right side and compare. Returns false when the paths were not used.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn complete_startup_selection(paths: &[String]) -> bool {
+    STARTUP_SINGLE.with(|c| {
+        let Some((weak, ctrl, at)) = c.borrow_mut().take() else {
+            return false;
+        };
+        let Some(w) = weak.upgrade() else { return false };
+        if at.elapsed() > Duration::from_secs(10) || !w.get_right_path().trim().is_empty() {
+            return false;
+        }
+        let (Some(first), Some(second)) = (paths.first(), paths.get(1).or(paths.first())) else {
+            return false;
+        };
+        // The batch may repeat the path already used on the left.
+        let left = w.get_left_path().to_string();
+        let right = if *first != left { first } else { second };
+        if *right == left {
+            return false;
+        }
+        w.set_right_path(SharedString::from(right.clone()));
+        if compare_on_open(&clean_path(&left), &clean_path(right)) {
+            start_compare_run(&ctrl, &w, false);
+        }
+        true
+    })
+}
+
+/// Whether two paths handed to the app (arguments, Open With, a drop) can be
+/// compared at once: two files (text diff) or two folders (folder compare).
+fn compare_on_open(a: &Path, b: &Path) -> bool {
+    (a.is_file() && b.is_file()) || (a.is_dir() && b.is_dir())
 }
 
 /// Re-run the comparison for the paths in the window. If one is already
