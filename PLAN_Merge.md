@@ -25,17 +25,17 @@ Build and test the Rust workspace; GUI behaviours that cannot be driven on scree
 
 ## Task checklist
 - [x] PLAN, worktree, branch
-- [ ] core: merge3 module + tests
-- [ ] core: PathCollector + tests
-- [ ] gui: auto-start compare (startup, drop, open events)
-- [ ] gui: horizontal scrolling in diff window
-- [ ] launch: local launcher with collection window (macOS)
-- [ ] packaging: plist, desktop, Inno Setup
-- [ ] gui: 3-way merge window + menu item
-- [ ] cli: `merge3` subcommand (optional if small)
-- [ ] docs: README, UserGuide
-- [ ] version bump 1.2.0 (own commit)
-- [ ] cargo build / test / clippy; final PLAN copied back
+- [x] core: merge3 module + tests
+- [x] core: PathCollector + tests
+- [x] gui: auto-start compare (startup, drop, open events)
+- [x] gui: horizontal scrolling in diff window
+- [ ] launch: local launcher (dropped: the kit launcher already collects an openURLs batch; the GUI now also completes a single-path start from a late open event)
+- [x] packaging: plist, desktop, Inno Setup
+- [x] gui: 3-way merge window + menu item
+- [ ] cli: `merge3` subcommand (skipped, optional)
+- [x] docs: README, UserGuide
+- [x] version bump 1.2.0 (own commit)
+- [x] cargo build / test / clippy; final PLAN copied back
 
 ## Verification
 `cargo build --workspace`, `cargo test --workspace`, unit tests for merge3 and PathCollector; slint compile via build. GUI behaviours (scroll sync, drops, Finder verb) cannot be driven here: untested.
@@ -47,3 +47,8 @@ Build and test the Rust workspace; GUI behaviours that cannot be driven on scree
 
 ## Restart notes
 Worktree: `$KIROCREW_SCRATCH/cc-120` (/Users/rich/.kiro/crew/scratch/8c91e018/cc-120), branch `1.2.0` from `main` (d2bc23b) in `/Users/rich/Development/Glowing Cat Projects/CompareCaracal`. Build: `cargo build --workspace`; test: `cargo test --workspace`; run: `cargo run -p comparecaracal-gui -- <left> <right>`.
+
+## Outcome
+Built with `cargo build --workspace`; `cargo test --workspace` and `cargo clippy --workspace` clean.
+Untested (needs a screen / OS): horizontal scroll bar drag, wheel and sync; Dock/Finder drops and Open With; Windows Explorer verb (`%1 %2` with MultiSelectModel=Player); Linux file-manager Open With; the merge window UI (core logic is unit tested). Not done: Finder Services entry, CLI merge3, Windows per-item-process fallback.
+Root cause note for bug 2: in-app drop and startup arg paths already called the compare; the likely failure was the macOS open event path (one-by-one events / start before event loop), so startup compare is now deferred 50 ms and events are collected 400 ms.
