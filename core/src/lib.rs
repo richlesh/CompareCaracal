@@ -3,12 +3,14 @@
 //! This crate has no UI dependencies so it can be tested on its own and shared
 //! by the GUI and the command-line tool.
 
+pub mod collect;
 pub mod compare;
 pub mod fileops;
 pub mod filter;
 pub mod hash;
 pub mod hashcache;
 pub mod merge;
+pub mod merge3;
 pub mod scan;
 pub mod sync;
 pub mod textdiff;
