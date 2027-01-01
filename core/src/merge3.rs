@@ -270,7 +270,15 @@ impl Merge3 {
     pub fn unresolved_count(&self) -> usize {
         self.regions
             .iter()
-            .filter(|r| matches!(r, Region::Changed { resolution: Resolution::Unresolved, .. }))
+            .filter(|r| {
+                matches!(
+                    r,
+                    Region::Changed {
+                        resolution: Resolution::Unresolved,
+                        ..
+                    }
+                )
+            })
             .count()
     }
 
@@ -403,7 +411,10 @@ mod tests {
         assert_eq!(m.unresolved_count(), 0);
         assert!(matches!(
             m.regions()[1],
-            Region::Changed { kind: RegionKind::BothSame, .. }
+            Region::Changed {
+                kind: RegionKind::BothSame,
+                ..
+            }
         ));
         assert_eq!(m.merged_text(), "a\nX\nc\n");
     }

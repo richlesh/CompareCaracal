@@ -79,6 +79,9 @@ mod tests {
         let mut c = PathCollector::new(Duration::from_millis(10));
         c.push("/a".into(), t0);
         c.push("/a".into(), t0);
-        assert_eq!(c.take_ready(t0 + Duration::from_secs(1)).unwrap(), vec!["/a"]);
+        assert_eq!(
+            c.take_ready(t0 + Duration::from_secs(1)).unwrap(),
+            vec!["/a"]
+        );
     }
 }

@@ -1168,7 +1168,9 @@ pub(crate) fn complete_startup_selection(paths: &[String]) -> bool {
         let Some((weak, ctrl, at)) = c.borrow_mut().take() else {
             return false;
         };
-        let Some(w) = weak.upgrade() else { return false };
+        let Some(w) = weak.upgrade() else {
+            return false;
+        };
         if at.elapsed() > Duration::from_secs(10) || !w.get_right_path().trim().is_empty() {
             return false;
         }
@@ -2488,7 +2490,12 @@ fn recompute_diff(win: &TextDiffWindow, state: &Rc<RefCell<DiffState>>) {
 /// Characters in the longest line of the rows; sets the horizontal scroll range.
 fn max_cols(rows: &[DiffRow]) -> i32 {
     rows.iter()
-        .map(|r| r.left_text.chars().count().max(r.right_text.chars().count()))
+        .map(|r| {
+            r.left_text
+                .chars()
+                .count()
+                .max(r.right_text.chars().count())
+        })
         .max()
         .unwrap_or(0) as i32
 }
@@ -4609,9 +4616,9 @@ fn merge3_render(win: &Merge3Window, st: &Rc<RefCell<MergeState>>, goto: bool) {
     win.set_manual(s.manual);
     win.set_dirty(s.dirty);
     let (l, b, r) = match s.selected.and_then(|i| s.m.regions().get(i)) {
-        Some(Region::Changed { base, left, right, .. }) => {
-            (left.join("\n"), base.join("\n"), right.join("\n"))
-        }
+        Some(Region::Changed {
+            base, left, right, ..
+        }) => (left.join("\n"), base.join("\n"), right.join("\n")),
         _ => Default::default(),
     };
     win.set_sel_left(SharedString::from(l));
@@ -4700,7 +4707,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(max_cols(&[]), 0);
-        assert_eq!(max_cols(&[row("abc", "abcdef"), row("héllo wörld", "")]), 11);
+        assert_eq!(
+            max_cols(&[row("abc", "abcdef"), row("héllo wörld", "")]),
+            11
+        );
     }
 
     #[test]
