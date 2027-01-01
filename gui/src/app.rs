@@ -4277,36 +4277,53 @@ struct MergeState {
 /// File > Merge Three Files: the left and right files come from the main
 /// window when both are files, otherwise they are asked for. The common base
 /// is always asked for.
+///
+/// The file dialogs are asynchronous. A blocking dialog would run its own
+/// modal loop inside the event-loop callback that started it; on macOS winit
+/// then aborts the process if it has an event to deliver meanwhile (for
+/// example a drag in the dialog).
 fn open_merge3_dialog(ctrl: &Ctrl, main: &MainWindow) {
-    let ask = |title: &str, near: &Path| {
-        let mut d = rfd::FileDialog::new().set_title(title);
-        if let Some(dir) = near.parent().filter(|p| p.is_dir()) {
-            d = d.set_directory(dir);
-        }
-        d.pick_file()
-    };
     let from_field = |s: String| {
         let p = clean_path(&s);
         p.is_file().then_some(p)
     };
-    let left = match from_field(main.get_left_path().to_string()) {
-        Some(p) => p,
-        None => match ask("Choose the left file", Path::new("")) {
+    let left_field = from_field(main.get_left_path().to_string());
+    let right_field = from_field(main.get_right_path().to_string());
+    let (ctrl, weak) = (ctrl.clone(), main.as_weak());
+    let _ = slint::spawn_local(async move {
+        let left = match left_field {
             Some(p) => p,
-            None => return,
-        },
-    };
-    let right = match from_field(main.get_right_path().to_string()) {
-        Some(p) => p,
-        None => match ask("Choose the right file", &left) {
+            None => match ask_file("Choose the left file", Path::new("")).await {
+                Some(p) => p,
+                None => return,
+            },
+        };
+        let right = match right_field {
             Some(p) => p,
-            None => return,
-        },
-    };
-    let Some(base) = ask("Choose the common base file (the ancestor of both)", &left) else {
-        return;
-    };
-    open_merge3(ctrl, main, &base, &left, &right);
+            None => match ask_file("Choose the right file", &left).await {
+                Some(p) => p,
+                None => return,
+            },
+        };
+        let Some(base) =
+            ask_file("Choose the common base file (the ancestor of both)", &left).await
+        else {
+            return;
+        };
+        if let Some(main) = weak.upgrade() {
+            open_merge3(&ctrl, &main, &base, &left, &right);
+        }
+    });
+}
+
+/// Ask for one file without blocking the event loop. The dialog starts in the
+/// folder of `near`.
+async fn ask_file(title: &str, near: &Path) -> Option<PathBuf> {
+    let mut d = rfd::AsyncFileDialog::new().set_title(title);
+    if let Some(dir) = near.parent().filter(|p| p.is_dir()) {
+        d = d.set_directory(dir);
+    }
+    d.pick_file().await.map(|h| h.path().to_path_buf())
 }
 
 fn open_merge3(ctrl: &Ctrl, main: &MainWindow, base: &Path, left: &Path, right: &Path) {
