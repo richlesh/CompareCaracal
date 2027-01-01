@@ -38,6 +38,9 @@ component Half inherits Rectangle {
     // Which side this half is: its tint applies for kinds 1 (both), plus 2 for
     // the left half and 3 for the right half.
     in property <bool> is-left;
+    // Horizontal scroll offset of the text and the width of the text area.
+    in property <length> scroll-x: 0px;
+    in property <length> content-w: 0px;
 
     clip: true;
     background: !root.present ? CompareColors.diff-filler
@@ -57,29 +60,37 @@ component Half inherits Rectangle {
             font-size: 12px;
         }
         Rectangle { width: 8px; }
-        if root.segs.length == 0: Text {
+        // The text area scrolls sideways; the line number stays put.
+        Rectangle {
             horizontal-stretch: 1;
-            text: root.text;
-            vertical-alignment: center;
-            color: Theme.text;
-            font-family: root.mono;
-            font-size: 13px;
-            overflow: clip;
-            wrap: no-wrap;
-        }
-        if root.segs.length > 0: HorizontalLayout {
-            horizontal-stretch: 1;
-            alignment: start;
-            spacing: 0px;
-            for seg in root.segs: Rectangle {
-                background: seg.changed ? CompareColors.diff-changed-strong : transparent;
-                Text {
-                    text: seg.text;
-                    vertical-alignment: center;
-                    color: Theme.text;
-                    font-family: root.mono;
-                    font-size: 13px;
-                    wrap: no-wrap;
+            clip: true;
+            if root.segs.length == 0: Text {
+                x: -root.scroll-x;
+                width: root.content-w;
+                height: parent.height;
+                text: root.text;
+                vertical-alignment: center;
+                color: Theme.text;
+                font-family: root.mono;
+                font-size: 13px;
+                overflow: clip;
+                wrap: no-wrap;
+            }
+            if root.segs.length > 0: HorizontalLayout {
+                x: -root.scroll-x;
+                width: root.content-w;
+                alignment: start;
+                spacing: 0px;
+                for seg in root.segs: Rectangle {
+                    background: seg.changed ? CompareColors.diff-changed-strong : transparent;
+                    Text {
+                        text: seg.text;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                        font-family: root.mono;
+                        font-size: 13px;
+                        wrap: no-wrap;
+                    }
                 }
             }
         }
@@ -116,6 +127,8 @@ export component TextDiffWindow inherits Window {
     in property <[DiffRow]> rows: [];
     in property <string> status;
     in property <int> diff-count: 0;
+    // Characters in the longest line; sets how far the panes scroll sideways.
+    in property <int> max-cols: 0;
     // Row to scroll to; bump goto-serial to request it.
     in property <int> goto-row: 0;
     in property <int> goto-serial: 0;
@@ -139,6 +152,14 @@ export component TextDiffWindow inherits Window {
     callback prev-diff();
 
     property <length> row-height: 20px;
+    // Horizontal scrolling. One offset drives both panes, so they stay in sync.
+    property <length> char-w: 8px;
+    property <length> content-w: root.max-cols * root.char-w + 16px;
+    property <length> pane-text-w: (panes.width - 44px) / 2 - 64px;
+    property <length> max-scroll: max(0px, root.content-w - root.pane-text-w);
+    property <bool> can-hscroll: root.max-scroll > 0px;
+    in-out property <length> hscroll: 0px;
+    property <length> scroll-x: min(max(0px, root.hscroll), root.max-scroll);
 
     changed goto-serial => {
         lv.content-y = -(max(0, root.goto-row - 3) * root.row-height);
@@ -187,10 +208,19 @@ export component TextDiffWindow inherits Window {
             }
         }
 
-        Rectangle {
+        panes := Rectangle {
             vertical-stretch: 1;
             border-width: 1px;
             border-color: Theme.border;
+            TouchArea {
+                // Sideways wheel or trackpad motion scrolls both panes.
+                scroll-event(e) => {
+                    if e.delta-x != 0px && root.can-hscroll {
+                        root.hscroll = min(max(0px, root.scroll-x - e.delta-x), root.max-scroll);
+                        return accept;
+                    }
+                    return reject;
+                }
             lv := ListView {
                 for row in root.rows: Rectangle {
                     height: root.row-height;
@@ -208,6 +238,8 @@ export component TextDiffWindow inherits Window {
                         text: row.left-text;
                         segs: row.left-segs;
                         mono: root.mono;
+                        scroll-x: root.scroll-x;
+                        content-w: root.content-w;
                     }
                     Rectangle {
                         x: parent.half;
@@ -242,7 +274,49 @@ export component TextDiffWindow inherits Window {
                         text: row.right-text;
                         segs: row.right-segs;
                         mono: root.mono;
+                        scroll-x: root.scroll-x;
+                        content-w: root.content-w;
                     }
+                }
+            }
+            }
+        }
+
+        // Horizontal scroll bar, shown only when a line is wider than a pane.
+        Rectangle {
+            visible: root.can-hscroll;
+            height: root.can-hscroll ? 14px : 0px;
+            background: Theme.card-bg;
+            border-width: 1px;
+            border-color: Theme.border;
+            property <length> thumb-w: max(24px, self.width * root.pane-text-w / root.content-w);
+            property <length> travel: max(1px, self.width - self.thumb-w);
+            Rectangle {
+                x: root.scroll-x / root.max-scroll * parent.travel;
+                width: parent.thumb-w;
+                height: parent.height - 4px;
+                y: 2px;
+                border-radius: 5px;
+                background: Theme.muted-text;
+                opacity: bar-ta.pressed ? 0.9 : 0.55;
+            }
+            bar-ta := TouchArea {
+                property <length> start-x;
+                property <length> start-scroll;
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        // A click off the thumb centers the thumb there first.
+                        self.start-x = self.mouse-x;
+                        self.start-scroll = root.scroll-x;
+                        if self.mouse-x < root.scroll-x / root.max-scroll * parent.travel
+                            || self.mouse-x > root.scroll-x / root.max-scroll * parent.travel + parent.thumb-w {
+                            root.hscroll = min(max(0px, (self.mouse-x - parent.thumb-w / 2) / parent.travel * root.max-scroll), root.max-scroll);
+                            self.start-scroll = root.hscroll;
+                        }
+                    }
+                }
+                moved => {
+                    root.hscroll = min(max(0px, self.start-scroll + (self.mouse-x - self.start-x) / parent.travel * root.max-scroll), root.max-scroll);
                 }
             }
         }

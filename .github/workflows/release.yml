@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.1.0)"
+        description: "Release version (e.g. 1.2.0)"
         required: true
       dry-run:
         description: "Dry run: build and package only"

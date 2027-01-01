@@ -2,7 +2,11 @@
 Type=Application
 Name=CompareCaracal
 Comment=CompareCaracal desktop application
-Exec=comparecaracal-gui %U
+Exec=comparecaracal-gui %F
 Icon=comparecaracal
 Terminal=false
-Categories=Utility;
+Categories=Utility;Development;
+Keywords=compare;diff;merge;sync;
+# Offered in a file manager's Open With menu for files and folders, including
+# when exactly two are selected: both paths arrive in %F and are compared.
+MimeType=inode/directory;text/plain;text/x-csrc;text/x-chdr;text/x-c++src;text/x-python;text/x-java;text/html;text/css;text/markdown;application/json;application/xml;application/x-shellscript;application/octet-stream;

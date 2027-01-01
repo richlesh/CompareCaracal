@@ -60,6 +60,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; \
   GroupDescription: "Additional shortcuts:"; Flags: unchecked
+Name: "shellmenu"; Description: "Add &Open With CompareCaracal, Select Left to Compare and Compare with Selected to the Explorer right-click menu"; \
+  GroupDescription: "Explorer integration:"
 Name: "addtopath"; Description: "Add the &command-line tool (comparecaracal) to PATH"; \
   GroupDescription: "Command line:"; Flags: unchecked
 
@@ -68,6 +70,58 @@ Source: "{#SourceDir}\{#GuiExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\{#CliExe}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Registry]
+; Explorer right-click verb for files and folders. With MultiSelectModel=Player
+; Explorer starts one process for a multi-selection and passes the items as
+; %1 and %2; the app compares the first two. Removed again on uninstall.
+Root: HKA; Subkey: "Software\Classes\*\shell\CompareCaracal"; ValueType: string; \
+  ValueData: "Open With {#AppName}"; Flags: uninsdeletekey; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\*\shell\CompareCaracal"; ValueType: string; \
+  ValueName: "Icon"; ValueData: """{app}\{#GuiExe}"""; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\*\shell\CompareCaracal"; ValueType: string; \
+  ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\*\shell\CompareCaracal\command"; ValueType: string; \
+  ValueData: """{app}\{#GuiExe}"" ""%1"" ""%2"""; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\CompareCaracal"; ValueType: string; \
+  ValueData: "Open With {#AppName}"; Flags: uninsdeletekey; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\CompareCaracal"; ValueType: string; \
+  ValueName: "Icon"; ValueData: """{app}\{#GuiExe}"""; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\CompareCaracal"; ValueType: string; \
+  ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\CompareCaracal\command"; ValueType: string; \
+  ValueData: """{app}\{#GuiExe}"" ""%1"" ""%2"""; Tasks: shellmenu
+
+; Two-step compare for any two items. Explorer starts one process per selected
+; item (or hides the verb) when a verb does not handle multi-select, so the
+; first item is remembered by `comparecaracal pick` (in
+; %LOCALAPPDATA%\CompareCaracal\pick.txt) and the second one opens the GUI.
+; shortcut: classic verbs on the console CLI show a console window briefly, and
+; sit under "Show more options" on Windows 11. A modern IExplorerCommand needs a
+; COM DLL and package identity; upgrade if that is wanted.
+Root: HKA; Subkey: "Software\Classes\*\shell\CompareCaracalSelectLeft"; ValueType: string; \
+  ValueData: "Select Left to Compare"; Flags: uninsdeletekey; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\*\shell\CompareCaracalSelectLeft"; ValueType: string; \
+  ValueName: "Icon"; ValueData: """{app}\{#GuiExe}"""; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\*\shell\CompareCaracalSelectLeft\command"; ValueType: string; \
+  ValueData: """{app}\{#CliExe}"" pick ""%1"""; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\*\shell\CompareCaracalCompareWith"; ValueType: string; \
+  ValueData: "Compare with Selected"; Flags: uninsdeletekey; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\*\shell\CompareCaracalCompareWith"; ValueType: string; \
+  ValueName: "Icon"; ValueData: """{app}\{#GuiExe}"""; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\*\shell\CompareCaracalCompareWith\command"; ValueType: string; \
+  ValueData: """{app}\{#CliExe}"" pick --compare ""%1"""; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\CompareCaracalSelectLeft"; ValueType: string; \
+  ValueData: "Select Left to Compare"; Flags: uninsdeletekey; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\CompareCaracalSelectLeft"; ValueType: string; \
+  ValueName: "Icon"; ValueData: """{app}\{#GuiExe}"""; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\CompareCaracalSelectLeft\command"; ValueType: string; \
+  ValueData: """{app}\{#CliExe}"" pick ""%1"""; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\CompareCaracalCompareWith"; ValueType: string; \
+  ValueData: "Compare with Selected"; Flags: uninsdeletekey; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\CompareCaracalCompareWith"; ValueType: string; \
+  ValueName: "Icon"; ValueData: """{app}\{#GuiExe}"""; Tasks: shellmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\CompareCaracalCompareWith\command"; ValueType: string; \
+  ValueData: """{app}\{#CliExe}"" pick --compare ""%1"""; Tasks: shellmenu
+
 ; Per-user PATH entry (only when the task is chosen and not already present).
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; \
   ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))

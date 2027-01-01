@@ -16,9 +16,10 @@ import { Theme, CompareColors, Hyperlink, DialogScrim, ClipField, ClipArea } fro
 import { AboutDialog, SplashDialog, LicenseDialog, SettingsDialog } from "@glowingcat/dialogs.slint";
 import { HlRow, Swatch, HlCell } from "@glowingcat/highlight.slint";
 import { TextDiffWindow, DiffRow, DiffSeg } from "diff.slint";
+import { Merge3Window, MergeItem } from "merge3.slint";
 
 // Re-exported so the Rust controller can instantiate them.
-export { Theme, CompareColors, HlRow, Swatch, TextDiffWindow, DiffRow, DiffSeg }
+export { Theme, CompareColors, HlRow, Swatch, TextDiffWindow, DiffRow, DiffSeg, Merge3Window, MergeItem }
 
 // One visible row of the folder view. Built by the Rust controller.
 export struct FolderRow {
@@ -622,6 +623,7 @@ export component MainWindow inherits Window {
     in property <bool> sync-running: false;
     in property <string> sync-progress;
     callback open-sync();
+    callback open-merge3();
     callback sync-mode-changed();
     callback plan-toggled(int, bool);
     callback sync-run();
@@ -725,6 +727,7 @@ export component MainWindow inherits Window {
             MenuSeparator { }
             MenuItem { title: "Compare"; activated => { root.compare(); } }
             MenuItem { title: "Synchronize…"; activated => { root.open-sync(); } }
+            MenuItem { title: "Merge Three Files…"; activated => { root.open-merge3(); } }
             Menu {
                 title: "Recents";
                 for label[i] in root.recent-labels: MenuItem {

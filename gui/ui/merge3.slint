@@ -1,0 +1,178 @@
+// Three-way merge window: the left, base and right text of the selected
+// change, a list of changes, and an editable merged output.
+
+import { Button, ListView, TextEdit, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
+import { Theme, CompareColors } from "theme.slint";
+
+export struct MergeItem {
+    text: string,
+    // 0 conflict not decided, 1 conflict decided, 2 automatic change
+    state: int,
+}
+
+component Pane inherits VerticalLayout {
+    in property <string> title;
+    in property <string> body;
+    in property <string> mono;
+    spacing: 2px;
+    horizontal-stretch: 1;
+    Text { text: root.title; color: Theme.muted-text; height: 18px; overflow: elide; }
+    TextEdit {
+        text: root.body;
+        read-only: true;
+        wrap: no-wrap;
+        font-size: 13px;
+    }
+}
+
+export component Merge3Window inherits Window {
+    title: root.window-title;
+    in property <string> window-title: "Merge Three Files";
+    preferred-width: 1200px;
+    preferred-height: 800px;
+    min-width: 700px;
+    min-height: 400px;
+    icon: root.window-icon;
+    background: Theme.window-bg;
+
+    in property <bool> theme-dark: true;
+    in property <length> base-font-size: 15px;
+    default-font-size: root.base-font-size;
+    in property <image> window-icon;
+    in property <string> mono: "Menlo";
+
+    init => {
+        Theme.dark = root.theme-dark;
+        Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    changed theme-dark => {
+        Theme.dark = root.theme-dark;
+        Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    in property <string> left-title;
+    in property <string> base-title;
+    in property <string> right-title;
+    in property <[MergeItem]> items: [];
+    in-out property <int> selected: -1;
+    in property <string> sel-left;
+    in property <string> sel-base;
+    in property <string> sel-right;
+    in-out property <string> output;
+    in property <int> unresolved: 0;
+    // True once the output was edited by hand; the Take buttons are off then.
+    in property <bool> manual: false;
+    in property <string> status;
+    in property <bool> dirty: false;
+    in property <bool> show-discard: false;
+    // Character offsets in the output to select and scroll to.
+    in property <int> goto-start: 0;
+    in property <int> goto-end: 0;
+    in property <int> goto-serial: 0;
+
+    callback select(int);
+    callback prev-conflict();
+    callback next-conflict();
+    callback take(int); // 0 left, 1 right, 2 both, 3 base
+    callback edited(string);
+    callback discard-manual();
+    callback save();
+    callback discard-close();
+    callback cancel-close();
+
+    changed goto-serial => {
+        out.set-selection-offsets(root.goto-start, root.goto-end);
+    }
+
+    VerticalBox {
+        padding: 8px;
+        spacing: 6px;
+
+        HorizontalBox {
+            padding: 0px;
+            spacing: 8px;
+            Button { text: "Previous Conflict"; enabled: root.items.length > 0; clicked => { root.prev-conflict(); } }
+            Button { text: "Next Conflict"; enabled: root.items.length > 0; clicked => { root.next-conflict(); } }
+            Button { text: "Take Left"; enabled: root.selected >= 0 && !root.manual; clicked => { root.take(0); } }
+            Button { text: "Take Right"; enabled: root.selected >= 0 && !root.manual; clicked => { root.take(1); } }
+            Button { text: "Take Both"; enabled: root.selected >= 0 && !root.manual; clicked => { root.take(2); } }
+            Button { text: "Take Base"; enabled: root.selected >= 0 && !root.manual; clicked => { root.take(3); } }
+            Button { text: "Discard Manual Edits"; enabled: root.manual; clicked => { root.discard-manual(); } }
+            Rectangle { horizontal-stretch: 1; }
+            Text { text: root.unresolved == 0 ? "No unresolved conflicts" : root.unresolved + " unresolved"; vertical-alignment: center; color: root.unresolved == 0 ? Theme.muted-text : Theme.link; }
+            Button { text: "Save Merged…"; clicked => { root.save(); } }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            vertical-stretch: 1;
+            Rectangle {
+                width: 240px;
+                border-width: 1px;
+                border-color: Theme.border;
+                ListView {
+                    for item[i] in root.items: Rectangle {
+                        height: 26px;
+                        background: i == root.selected ? Theme.border : transparent;
+                        Text {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            text: item.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            color: item.state == 0 ? Theme.link : Theme.text;
+                        }
+                        TouchArea { clicked => { root.select(i); } }
+                    }
+                }
+            }
+            VerticalLayout {
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    vertical-stretch: 1;
+                    Pane { title: root.left-title; body: root.sel-left; mono: root.mono; }
+                    Pane { title: root.base-title; body: root.sel-base; mono: root.mono; }
+                    Pane { title: root.right-title; body: root.sel-right; mono: root.mono; }
+                }
+                VerticalLayout {
+                    spacing: 2px;
+                    vertical-stretch: 2;
+                    Text { text: "Merged output (editable)"; color: Theme.muted-text; height: 18px; }
+                    out := TextEdit {
+                        text <=> root.output;
+                        wrap: no-wrap;
+                        font-size: 13px;
+                        edited(t) => { root.edited(t); }
+                    }
+                }
+            }
+        }
+
+        Text { text: root.status; color: Theme.muted-text; }
+    }
+
+    if root.show-discard: Rectangle {
+        background: Theme.scrim;
+        TouchArea { }
+        Rectangle {
+            width: 340px;
+            height: dcol.preferred-height + 32px;
+            background: Theme.card-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            dcol := VerticalBox {
+                padding: 16px;
+                spacing: 10px;
+                Text { text: "Discard unsaved merge?"; font-weight: 700; horizontal-alignment: center; color: Theme.text; }
+                Text { text: "The merged output has not been saved."; wrap: word-wrap; horizontal-alignment: center; color: Theme.muted-text; }
+                HorizontalBox {
+                    alignment: center;
+                    Button { text: "Keep Editing"; clicked => { root.cancel-close(); } }
+                    Button { text: "Discard"; clicked => { root.discard-close(); } }
+                }
+            }
+        }
+    }
+}

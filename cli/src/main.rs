@@ -1,7 +1,7 @@
 //! `comparecaracal`: command-line folder compare, file diff and sync.
 //!
 //! Exit status: 0 = no differences, 1 = differences found (or, for `sync`,
-//! some actions failed), 2 = error.
+//! some actions failed; for `merge3`, conflicts left unresolved), 2 = error.
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -41,8 +41,40 @@ enum Cmd {
     Diff(DiffArgs),
     /// Synchronize two folders.
     Sync(SyncArgs),
+    /// Three-way merge of two edited text files against their common base.
+    Merge3(Merge3Args),
+    /// Remember a first item, then compare it with a second one (file managers
+    /// that cannot pass two selected items at once).
+    Pick(PickArgs),
+    /// Install or remove the macOS Finder Quick Action.
+    QuickAction(QuickActionArgs),
     /// Delete every hash remembered for `--mode hash`.
     ClearCache,
+}
+
+#[derive(Args)]
+struct PickArgs {
+    /// The selected file or folder.
+    path: Option<PathBuf>,
+    /// Treat `path` as the second item: compare it with the remembered one and
+    /// open the GUI. Without a remembered item it is remembered instead.
+    #[arg(long, requires = "path")]
+    compare: bool,
+    /// Forget the remembered item.
+    #[arg(long, conflicts_with_all = ["path", "compare"])]
+    clear: bool,
+}
+
+#[derive(Args)]
+struct QuickActionArgs {
+    #[arg(value_enum)]
+    action: QuickActionOp,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum QuickActionOp {
+    Install,
+    Uninstall,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -125,6 +157,36 @@ struct DiffArgs {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum ConflictArg {
+    /// Write `<<<<<<<` / `|||||||` / `=======` / `>>>>>>>` markers and exit 1.
+    Markers,
+    /// Take the left version of every conflict.
+    Left,
+    /// Take the right version of every conflict.
+    Right,
+    /// Take the left lines, then the right lines.
+    Both,
+    /// Take the base version of every conflict.
+    Base,
+}
+
+#[derive(Args)]
+struct Merge3Args {
+    /// The common ancestor.
+    base: PathBuf,
+    /// Your version.
+    left: PathBuf,
+    /// The other version.
+    right: PathBuf,
+    /// Write the result here (atomically) instead of standard output.
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// What to do with changes that conflict.
+    #[arg(long, value_enum, default_value = "markers")]
+    on_conflict: ConflictArg,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum SyncArg {
     /// Make the right folder identical to the left.
     MirrorLtr,
@@ -202,6 +264,95 @@ fn open_cache() -> Option<Arc<dyn HashCache>> {
             None
         }
     }
+}
+
+fn cmd_pick(a: PickArgs) -> Result<ExitCode> {
+    use comparecaracal_core::pick::{self, PickOutcome};
+    let Some(state) = pick::default_state_file() else {
+        bail!("no place to remember the selection");
+    };
+    if a.clear {
+        pick::clear(&state)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let Some(path) = a.path else {
+        match pick::stored_left(&state) {
+            Some(p) => println!("left: {}", p.display()),
+            None => println!("nothing selected"),
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    // Not canonicalize: on Windows that yields `\\?\` paths.
+    if path.symlink_metadata().is_err() {
+        bail!("cannot read {}", path.display());
+    }
+    let path = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if !a.compare {
+        pick::select_left(&state, &path)?;
+        println!("left: {}", path.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    match pick::pick_second(&state, &path)? {
+        PickOutcome::Stored => println!("left: {} (now pick the second item)", path.display()),
+        PickOutcome::Compare { left, right } => open_gui(&left, &right)?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Open the GUI on two paths: the GUI next to this executable, the macOS app
+/// bundle this executable is inside, or `comparecaracal-gui` on PATH.
+fn open_gui(left: &Path, right: &Path) -> Result<()> {
+    use std::process::Command;
+    let gui_name = format!("comparecaracal-gui{}", std::env::consts::EXE_SUFFIX);
+    let exe = std::env::current_exe().ok();
+    let sibling = exe
+        .as_ref()
+        .and_then(|e| e.parent())
+        .map(|d| d.join(&gui_name))
+        .filter(|p| p.is_file());
+    let bundle = exe.as_ref().and_then(|e| {
+        e.ancestors()
+            .find(|p| p.extension().is_some_and(|x| x == "app"))
+    });
+    let mut cmd = match (sibling, bundle) {
+        (Some(gui), _) => Command::new(gui),
+        (None, Some(app)) if cfg!(target_os = "macos") => {
+            let mut c = Command::new("open");
+            c.arg("-n").arg(app).arg("--args");
+            c
+        }
+        _ => Command::new(&gui_name),
+    };
+    cmd.arg(left)
+        .arg(right)
+        .spawn()
+        .with_context(|| format!("cannot start {gui_name}"))?;
+    Ok(())
+}
+
+fn cmd_quick_action(a: QuickActionArgs) -> Result<ExitCode> {
+    use comparecaracal_core::quickaction;
+    let Some(dir) = quickaction::services_dir() else {
+        bail!("no home folder");
+    };
+    match a.action {
+        QuickActionOp::Install => {
+            let b = quickaction::install(&dir)?;
+            println!("installed {}", b.display());
+        }
+        QuickActionOp::Uninstall => {
+            if quickaction::uninstall(&dir)? {
+                println!("removed the Quick Action from {}", dir.display());
+            } else {
+                println!("the Quick Action was not installed");
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_clear_cache() -> Result<ExitCode> {
@@ -390,6 +541,43 @@ fn describe(a: &Action) -> String {
     }
 }
 
+fn cmd_merge3(a: Merge3Args) -> Result<ExitCode> {
+    use comparecaracal_core::merge3::{Merge3, Resolution};
+    let (b, l, r) = (
+        read_text(&a.base)?,
+        read_text(&a.left)?,
+        read_text(&a.right)?,
+    );
+    let mut m = Merge3::new(&b, &l, &r);
+    let total = m.conflicts().len();
+    let how = match a.on_conflict {
+        ConflictArg::Markers => None,
+        ConflictArg::Left => Some(Resolution::Left),
+        ConflictArg::Right => Some(Resolution::Right),
+        ConflictArg::Both => Some(Resolution::Both),
+        ConflictArg::Base => Some(Resolution::Base),
+    };
+    if let Some(how) = how {
+        m.resolve_all_unresolved(how);
+    }
+    let left_over = m.unresolved_count();
+    let text = m.merged_text();
+    match &a.output {
+        Some(p) => comparecaracal_core::merge::save_text(p, &text)
+            .map_err(|e| anyhow::anyhow!("writing {}: {e}", p.display()))?,
+        None => std::io::stdout().write_all(text.as_bytes())?,
+    }
+    if left_over > 0 {
+        eprintln!("{left_over} conflict(s) left unresolved (conflict markers written)");
+        Ok(ExitCode::from(1))
+    } else {
+        if total > 0 {
+            eprintln!("{total} conflict(s) resolved automatically");
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
 fn cmd_sync(a: SyncArgs) -> Result<ExitCode> {
     let mode = match a.sync {
         SyncArg::MirrorLtr => SyncMode::Mirror { from: Side::Left },
@@ -465,6 +653,9 @@ fn main() -> ExitCode {
         Cmd::Compare(a) => cmd_compare(a),
         Cmd::Diff(a) => cmd_diff(a),
         Cmd::Sync(a) => cmd_sync(a),
+        Cmd::Merge3(a) => cmd_merge3(a),
+        Cmd::Pick(a) => cmd_pick(a),
+        Cmd::QuickAction(a) => cmd_quick_action(a),
         Cmd::ClearCache => cmd_clear_cache(),
     };
     match r {

@@ -9,8 +9,11 @@
 //! class at run time. The method starts a new CompareCaracal instance with the
 //! first two dropped paths, the same as dropping them on the closed app.
 
+use std::cell::RefCell;
 use std::os::raw::c_char;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use comparecaracal_core::collect::{PathCollector, DEFAULT_WINDOW};
 
 use objc2::ffi;
 use objc2::runtime::{AnyClass, AnyObject, Sel};
@@ -72,16 +75,33 @@ unsafe extern "C" fn open_urls(
     _app: &AnyObject,
     urls: &NSArray<NSURL>,
 ) {
-    let mut paths = Vec::new();
     for i in 0..urls.count() {
         if let Some(p) = unsafe { urls.objectAtIndex(i) }.path() {
-            paths.push(p.to_string());
+            collect_path(p.to_string());
         }
     }
+}
+
+thread_local! {
+    /// Paths from open events. Finder may send one event per selected item, so
+    /// they are held for a short window and combined.
+    static COLLECTOR: RefCell<PathCollector> = RefCell::new(PathCollector::default());
+}
+
+/// Add a path from an open event and check for a finished batch a little
+/// after the window has passed.
+fn collect_path(path: String) {
+    COLLECTOR.with(|c| c.borrow_mut().push(path, Instant::now()));
+    slint::Timer::single_shot(DEFAULT_WINDOW + Duration::from_millis(50), flush);
+}
+
+fn flush() {
+    let batch = COLLECTOR.with(|c| c.borrow_mut().take_ready(Instant::now()));
+    let Some(mut paths) = batch else { return };
     // Two paths compare; one fills the left side; more than two use the first
     // two, as on the command line.
     paths.truncate(2);
-    if paths.is_empty() {
+    if paths.is_empty() || crate::app::complete_startup_selection(&paths) {
         return;
     }
     if let Err(e) = crate::app::open_new_window(&paths) {

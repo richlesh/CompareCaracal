@@ -1,0 +1,9 @@
+[Nemo Action]
+Name=Compare with CompareCaracal
+Comment=Compare the two selected items
+Exec=comparecaracal-gui %F
+Icon-Name=comparecaracal
+Selection=2
+Extensions=any;
+Quote=double
+Dependencies=comparecaracal-gui;

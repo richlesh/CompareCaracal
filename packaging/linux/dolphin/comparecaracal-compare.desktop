@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=KonqPopupMenu/Plugin
+MimeType=all/all;inode/directory;
+Actions=compareTwo
+X-KDE-MinNumberOfUrls=2
+X-KDE-MaxNumberOfUrls=2
+X-KDE-Submenu=CompareCaracal
+
+[Desktop Action compareTwo]
+Name=Compare with CompareCaracal
+Icon=comparecaracal
+Exec=comparecaracal-gui %F

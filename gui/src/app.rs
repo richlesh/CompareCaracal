@@ -303,20 +303,22 @@ pub fn run() -> Result<(), slint::PlatformError> {
         window.set_mode_index(c.settings.mode_index());
         window.set_view_mode(c.settings.view_mode_index());
     }
-    let mut start_compare = false;
-    let mut start_diff: Option<(PathBuf, PathBuf)> = None;
-    if let Some(a) = args.first() {
+    // Paths from the OS (command line, Open With, a drop on the icon) fill both
+    // sides, and the compare then starts on its own.
+    // Also drop the empty or unexpanded "%2" the Windows Explorer verb can pass
+    // when only one item is selected.
+    args.retain(|a| !a.starts_with("-psn_") && !a.trim().is_empty() && a != "%2");
+    let start_paths: Option<(PathBuf, PathBuf)> = if let Some(a) = args.first() {
         window.set_left_path(SharedString::from(a.clone()));
         if let Some(b) = args.get(1) {
             window.set_right_path(SharedString::from(b.clone()));
-            let (pa, pb) = (Path::new(a), Path::new(b));
-            if pa.is_file() && pb.is_file() {
-                start_diff = Some((pa.to_path_buf(), pb.to_path_buf()));
-            } else if pa.is_dir() && pb.is_dir() {
-                start_compare = true;
-            }
+            Some((clean_path(a), clean_path(b)))
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
 
     wire_callbacks(&window, &ctrl);
 
@@ -346,10 +348,24 @@ pub fn run() -> Result<(), slint::PlatformError> {
         show_nag(&ctrl, &window);
     }
 
-    if let Some((a, b)) = start_diff {
-        open_text_diff(&ctrl, &window, &a, &b);
-    } else if start_compare {
-        start_compare_run(&ctrl, &window, false);
+    // One path from the launcher: the second item of the same selection may
+    // still arrive as a separate open event (macOS).
+    if args.len() == 1 {
+        STARTUP_SINGLE.with(|c| {
+            *c.borrow_mut() = Some((window.as_weak(), ctrl.clone(), std::time::Instant::now()));
+        });
+    }
+    // Start once the event loop is running, so a window opened by the compare
+    // is not created before the main window is on screen.
+    if let Some((a, b)) = start_paths {
+        if compare_on_open(&a, &b) {
+            let (ctrl, weak) = (ctrl.clone(), window.as_weak());
+            slint::Timer::single_shot(Duration::from_millis(50), move || {
+                if let Some(w) = weak.upgrade() {
+                    start_compare_run(&ctrl, &w, false);
+                }
+            });
+        }
     }
 
     install_drag_and_drop(&window, &ctrl);
@@ -799,6 +815,16 @@ fn wire_callbacks(window: &MainWindow, ctrl: &Ctrl) {
         });
     }
 
+    // ---- Merge three files ----
+    {
+        let (ctrl, h) = (ctrl.clone(), window.as_weak());
+        window.on_open_merge3(move || {
+            if let Some(w) = h.upgrade() {
+                open_merge3_dialog(&ctrl, &w);
+            }
+        });
+    }
+
     // ---- Sync ----
     {
         let (ctrl, h) = (ctrl.clone(), window.as_weak());
@@ -1125,6 +1151,48 @@ fn refresh_wanted(left: &str, right: &str, from_user: bool) -> bool {
         return false;
     }
     from_user || !(l.is_file() && r.is_file())
+}
+
+thread_local! {
+    /// The main window that was opened with a single path, and when.
+    static STARTUP_SINGLE: RefCell<Option<(slint::Weak<MainWindow>, Ctrl, std::time::Instant)>> =
+        const { RefCell::new(None) };
+}
+
+/// Paths from OS open events that arrive just after the app was launched with
+/// a single path belong to that same selection: put the next one on the empty
+/// right side and compare. Returns false when the paths were not used.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn complete_startup_selection(paths: &[String]) -> bool {
+    STARTUP_SINGLE.with(|c| {
+        let Some((weak, ctrl, at)) = c.borrow_mut().take() else {
+            return false;
+        };
+        let Some(w) = weak.upgrade() else { return false };
+        if at.elapsed() > Duration::from_secs(10) || !w.get_right_path().trim().is_empty() {
+            return false;
+        }
+        let (Some(first), Some(second)) = (paths.first(), paths.get(1).or(paths.first())) else {
+            return false;
+        };
+        // The batch may repeat the path already used on the left.
+        let left = w.get_left_path().to_string();
+        let right = if *first != left { first } else { second };
+        if *right == left {
+            return false;
+        }
+        w.set_right_path(SharedString::from(right.clone()));
+        if compare_on_open(&clean_path(&left), &clean_path(right)) {
+            start_compare_run(&ctrl, &w, false);
+        }
+        true
+    })
+}
+
+/// Whether two paths handed to the app (arguments, Open With, a drop) can be
+/// compared at once: two files (text diff) or two folders (folder compare).
+fn compare_on_open(a: &Path, b: &Path) -> bool {
+    (a.is_file() && b.is_file()) || (a.is_dir() && b.is_dir())
 }
 
 /// Re-run the comparison for the paths in the window. If one is already
@@ -2402,6 +2470,7 @@ fn recompute_diff(win: &TextDiffWindow, state: &Rc<RefCell<DiffState>>) {
             .map(|(i, r)| to_diff_row(r, hunk_at.get(&i).copied().unwrap_or(-1)))
             .collect();
         win.set_diff_count(diff.hunks.len() as i32);
+        win.set_max_cols(max_cols(&rows));
         win.set_status(SharedString::from(if diff.is_identical() {
             "The files are identical.".to_string()
         } else {
@@ -2414,6 +2483,14 @@ fn recompute_diff(win: &TextDiffWindow, state: &Rc<RefCell<DiffState>>) {
         st.diff = diff;
     }
     refresh_diff_flags(win, state);
+}
+
+/// Characters in the longest line of the rows; sets the horizontal scroll range.
+fn max_cols(rows: &[DiffRow]) -> i32 {
+    rows.iter()
+        .map(|r| r.left_text.chars().count().max(r.right_text.chars().count()))
+        .max()
+        .unwrap_or(0) as i32
 }
 
 fn step_hunk(win: &TextDiffWindow, state: &Rc<RefCell<DiffState>>, forward: bool) {
@@ -4177,6 +4254,389 @@ fn settings_save(ctrl: &Ctrl, w: &MainWindow) {
 }
 
 // ---------------------------------------------------------------------------
+// Three-way merge
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// Open merge windows; keeping the handle keeps the window alive.
+    static MERGE_WINDOWS: RefCell<Vec<(u64, Merge3Window)>> = const { RefCell::new(Vec::new()) };
+}
+
+struct MergeState {
+    m: comparecaracal_core::merge3::Merge3,
+    /// Region index of each row in the change list.
+    rows: Vec<usize>,
+    /// Selected region.
+    selected: Option<usize>,
+    /// The output was edited by hand, so it no longer follows the choices.
+    manual: bool,
+    dirty: bool,
+    left_path: PathBuf,
+}
+
+/// File > Merge Three Files: the left and right files come from the main
+/// window when both are files, otherwise they are asked for. The common base
+/// is always asked for.
+///
+/// The file dialogs are asynchronous. A blocking dialog would run its own
+/// modal loop inside the event-loop callback that started it; on macOS winit
+/// then aborts the process if it has an event to deliver meanwhile (for
+/// example a drag in the dialog).
+fn open_merge3_dialog(ctrl: &Ctrl, main: &MainWindow) {
+    let from_field = |s: String| {
+        let p = clean_path(&s);
+        p.is_file().then_some(p)
+    };
+    let left_field = from_field(main.get_left_path().to_string());
+    let right_field = from_field(main.get_right_path().to_string());
+    let (ctrl, weak) = (ctrl.clone(), main.as_weak());
+    let _ = slint::spawn_local(async move {
+        let left = match left_field {
+            Some(p) => p,
+            None => match ask_file("Choose the left file", Path::new("")).await {
+                Some(p) => p,
+                None => return,
+            },
+        };
+        let right = match right_field {
+            Some(p) => p,
+            None => match ask_file("Choose the right file", &left).await {
+                Some(p) => p,
+                None => return,
+            },
+        };
+        let Some(base) =
+            ask_file("Choose the common base file (the ancestor of both)", &left).await
+        else {
+            return;
+        };
+        if let Some(main) = weak.upgrade() {
+            open_merge3(&ctrl, &main, &base, &left, &right);
+        }
+    });
+}
+
+/// Ask for one file without blocking the event loop. The dialog starts in the
+/// folder of `near`.
+async fn ask_file(title: &str, near: &Path) -> Option<PathBuf> {
+    let mut d = rfd::AsyncFileDialog::new().set_title(title);
+    if let Some(dir) = near.parent().filter(|p| p.is_dir()) {
+        d = d.set_directory(dir);
+    }
+    d.pick_file().await.map(|h| h.path().to_path_buf())
+}
+
+fn open_merge3(ctrl: &Ctrl, main: &MainWindow, base: &Path, left: &Path, right: &Path) {
+    let mut texts = Vec::new();
+    for p in [base, left, right] {
+        match read_text_file(p) {
+            Ok(t) if t.utf8 => texts.push(t.text),
+            Ok(_) => {
+                main.set_status(SharedString::from(format!(
+                    "{} is not valid UTF-8; it cannot be merged safely.",
+                    p.display()
+                )));
+                return;
+            }
+            Err(e) => {
+                main.set_status(SharedString::from(e));
+                return;
+            }
+        }
+    }
+    let win = match Merge3Window::new() {
+        Ok(w) => w,
+        Err(e) => {
+            main.set_status(SharedString::from(format!("Could not open window: {e}")));
+            return;
+        }
+    };
+    win.set_theme_dark(main.get_theme_dark());
+    {
+        let dark = main.get_theme_dark();
+        let pal = colors::palette(&ctrl.borrow().colors[dark as usize], dark);
+        push_palette(&win.global::<Theme>(), &win.global::<CompareColors>(), &pal);
+    }
+    win.set_base_font_size(main.get_base_font_size());
+    win.set_window_icon(main.get_window_icon());
+    win.set_mono(SharedString::from(mono_font()));
+    win.set_left_title(SharedString::from(format!("Left: {}", left.display())));
+    win.set_base_title(SharedString::from(format!("Base: {}", base.display())));
+    win.set_right_title(SharedString::from(format!("Right: {}", right.display())));
+    win.set_window_title(SharedString::from(format!(
+        "Merge {} + {}",
+        short_name(&left.to_string_lossy()),
+        short_name(&right.to_string_lossy())
+    )));
+
+    let m = comparecaracal_core::merge3::Merge3::new(&texts[0], &texts[1], &texts[2]);
+    let st = Rc::new(RefCell::new(MergeState {
+        m,
+        rows: Vec::new(),
+        selected: None,
+        manual: false,
+        dirty: false,
+        left_path: left.to_path_buf(),
+    }));
+    {
+        let first = st.borrow().m.next_conflict(None);
+        st.borrow_mut().selected = first;
+    }
+    merge3_render(&win, &st, true);
+
+    {
+        let (w, st) = (win.as_weak(), st.clone());
+        win.on_select(move |row| {
+            let Some(w) = w.upgrade() else { return };
+            let region = st.borrow().rows.get(row as usize).copied();
+            st.borrow_mut().selected = region;
+            merge3_render(&w, &st, true);
+        });
+    }
+    for forward in [true, false] {
+        let (w, st) = (win.as_weak(), st.clone());
+        let f = move || {
+            let Some(w) = w.upgrade() else { return };
+            let next = {
+                let s = st.borrow();
+                let from = s.selected;
+                if forward {
+                    s.m.next_conflict(from).or_else(|| s.m.next_conflict(None))
+                } else {
+                    s.m.prev_conflict(from)
+                        .or_else(|| s.m.conflicts().last().copied())
+                }
+            };
+            if next.is_none() {
+                w.set_status(SharedString::from("There are no conflicts."));
+                return;
+            }
+            st.borrow_mut().selected = next;
+            merge3_render(&w, &st, true);
+        };
+        if forward {
+            win.on_next_conflict(f);
+        } else {
+            win.on_prev_conflict(f);
+        }
+    }
+    {
+        let (w, st) = (win.as_weak(), st.clone());
+        win.on_take(move |how| {
+            use comparecaracal_core::merge3::Resolution;
+            let Some(w) = w.upgrade() else { return };
+            {
+                let mut s = st.borrow_mut();
+                let Some(sel) = s.selected else { return };
+                let how = match how {
+                    0 => Resolution::Left,
+                    1 => Resolution::Right,
+                    2 => Resolution::Both,
+                    _ => Resolution::Base,
+                };
+                s.m.resolve(sel, how);
+                s.dirty = true;
+            }
+            merge3_render(&w, &st, true);
+        });
+    }
+    {
+        let (w, st) = (win.as_weak(), st.clone());
+        win.on_edited(move |_| {
+            let Some(w) = w.upgrade() else { return };
+            let mut s = st.borrow_mut();
+            s.manual = true;
+            s.dirty = true;
+            w.set_manual(true);
+            w.set_dirty(true);
+            w.set_status(SharedString::from(
+                "Edited by hand. Use Discard Manual Edits to go back to the Take choices.",
+            ));
+        });
+    }
+    {
+        let (w, st) = (win.as_weak(), st.clone());
+        win.on_discard_manual(move || {
+            let Some(w) = w.upgrade() else { return };
+            st.borrow_mut().manual = false;
+            merge3_render(&w, &st, false);
+        });
+    }
+    {
+        let (w, st) = (win.as_weak(), st.clone());
+        win.on_save(move || {
+            let Some(w) = w.upgrade() else { return };
+            let (manual, unresolved, left) = {
+                let s = st.borrow();
+                (s.manual, s.m.unresolved_count(), s.left_path.clone())
+            };
+            if !manual && unresolved > 0 {
+                w.set_status(SharedString::from(format!(
+                    "{unresolved} conflict(s) are not resolved. Take left, right or both for each, or edit the output."
+                )));
+                return;
+            }
+            let text = w.get_output().to_string();
+            let mut d = rfd::FileDialog::new().set_title("Save merged file");
+            if let Some(dir) = left.parent() {
+                d = d.set_directory(dir);
+            }
+            if let Some(n) = left.file_name() {
+                d = d.set_file_name(n.to_string_lossy());
+            }
+            let Some(path) = d.save_file() else { return };
+            match comparecaracal_core::merge::save_text(&path, &text) {
+                Ok(()) => {
+                    st.borrow_mut().dirty = false;
+                    w.set_dirty(false);
+                    let marker = text.lines().any(|l| l.starts_with("<<<<<<< "));
+                    w.set_status(SharedString::from(format!(
+                        "Saved {}{}",
+                        path.display(),
+                        if marker { " (conflict markers are still in the text)" } else { "" }
+                    )));
+                }
+                Err(e) => w.set_status(SharedString::from(format!("Save failed: {e}"))),
+            }
+        });
+    }
+
+    let id = {
+        let mut c = ctrl.borrow_mut();
+        let id = c.next_window_id;
+        c.next_window_id += 1;
+        id
+    };
+    let forget = move || {
+        slint::Timer::single_shot(Duration::from_millis(0), move || {
+            MERGE_WINDOWS.with(|m| m.borrow_mut().retain(|(i, _)| *i != id));
+        });
+    };
+    {
+        let (w, st) = (win.as_weak(), st.clone());
+        win.window().on_close_requested(move || {
+            if st.borrow().dirty {
+                if let Some(w) = w.upgrade() {
+                    w.set_show_discard(true);
+                }
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            forget();
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+    {
+        let w = win.as_weak();
+        win.on_cancel_close(move || {
+            if let Some(w) = w.upgrade() {
+                w.set_show_discard(false);
+            }
+        });
+    }
+    {
+        let w = win.as_weak();
+        win.on_discard_close(move || {
+            if let Some(w) = w.upgrade() {
+                w.set_show_discard(false);
+                let _ = w.hide();
+            }
+            forget();
+        });
+    }
+    if win.show().is_ok() {
+        MERGE_WINDOWS.with(|m| m.borrow_mut().push((id, win)));
+    }
+}
+
+/// Byte offset of the start of line `line` (0-based) in `text`.
+fn line_offset(text: &str, line: usize) -> usize {
+    text.split_inclusive('\n').take(line).map(str::len).sum()
+}
+
+/// Refresh the merge window from its state. `goto` scrolls the output to the
+/// selected region (not possible once the output has been edited by hand).
+fn merge3_render(win: &Merge3Window, st: &Rc<RefCell<MergeState>>, goto: bool) {
+    use comparecaracal_core::merge3::{Region, RegionKind, Resolution};
+    let mut s = st.borrow_mut();
+    let changed = s.m.changed();
+    let mut items = Vec::new();
+    let (mut nconf, mut nchg) = (0, 0);
+    for &i in &changed {
+        let Region::Changed {
+            kind, resolution, ..
+        } = &s.m.regions()[i]
+        else {
+            continue;
+        };
+        let (text, state) = if *kind == RegionKind::Conflict {
+            nconf += 1;
+            let how = match resolution {
+                Resolution::Unresolved => "unresolved",
+                Resolution::Left => "took left",
+                Resolution::Right => "took right",
+                Resolution::Both => "took both",
+                Resolution::BothRightFirst => "took both",
+                Resolution::Base => "took base",
+                Resolution::Manual(_) => "edited",
+            };
+            (
+                format!("Conflict {nconf}: {how}"),
+                (*resolution != Resolution::Unresolved) as i32,
+            )
+        } else {
+            nchg += 1;
+            let who = match kind {
+                RegionKind::LeftOnly => "left only",
+                RegionKind::RightOnly => "right only",
+                _ => "same on both",
+            };
+            (format!("Change {nchg}: {who}"), 2)
+        };
+        items.push(MergeItem {
+            text: SharedString::from(text),
+            state,
+        });
+    }
+    s.rows = changed;
+    let sel_row = s
+        .selected
+        .and_then(|r| s.rows.iter().position(|&x| x == r))
+        .map(|p| p as i32)
+        .unwrap_or(-1);
+    win.set_items(ModelRc::new(VecModel::from(items)));
+    win.set_selected(sel_row);
+    win.set_unresolved(s.m.unresolved_count() as i32);
+    win.set_manual(s.manual);
+    win.set_dirty(s.dirty);
+    let (l, b, r) = match s.selected.and_then(|i| s.m.regions().get(i)) {
+        Some(Region::Changed { base, left, right, .. }) => {
+            (left.join("\n"), base.join("\n"), right.join("\n"))
+        }
+        _ => Default::default(),
+    };
+    win.set_sel_left(SharedString::from(l));
+    win.set_sel_base(SharedString::from(b));
+    win.set_sel_right(SharedString::from(r));
+    if !s.manual {
+        win.set_output(SharedString::from(s.m.merged_text()));
+        if goto {
+            if let Some(range) = s.selected.and_then(|i| s.m.region_output_lines(i)) {
+                let text = win.get_output().to_string();
+                let a = line_offset(&text, range.start);
+                let z = line_offset(&text, range.end).max(a);
+                win.set_goto_start(a as i32);
+                win.set_goto_end(z as i32);
+                win.set_goto_serial(win.get_goto_serial() + 1);
+            }
+        }
+    }
+    win.set_status(SharedString::from(format!(
+        "{nconf} conflict(s), {nchg} automatic change(s), {} unresolved",
+        s.m.unresolved_count()
+    )));
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -4220,6 +4680,28 @@ fn load_app_icon() -> Option<slint::Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_files_or_two_folders_compare_on_open() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (f1, f2) = (dir.join("Cargo.toml"), dir.join("build.rs"));
+        let src = dir.join("src");
+        assert!(compare_on_open(&f1, &f2));
+        assert!(compare_on_open(dir, &src));
+        assert!(!compare_on_open(&f1, &src));
+        assert!(!compare_on_open(&f1, &dir.join("missing")));
+    }
+
+    #[test]
+    fn longest_line_sets_scroll_width() {
+        let row = |l: &str, r: &str| DiffRow {
+            left_text: l.into(),
+            right_text: r.into(),
+            ..Default::default()
+        };
+        assert_eq!(max_cols(&[]), 0);
+        assert_eq!(max_cols(&[row("abc", "abcdef"), row("héllo wörld", "")]), 11);
+    }
 
     #[test]
     fn bytes_are_humanized() {

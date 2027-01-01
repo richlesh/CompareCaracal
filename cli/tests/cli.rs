@@ -172,3 +172,97 @@ fn hash_mode_remembers_hashes_and_clear_cache_forgets_them() {
         .unwrap();
     assert!(!db2.exists());
 }
+
+#[test]
+fn merge3_clean_conflict_and_resolution() {
+    let d = tempfile::tempdir().unwrap();
+    let w = |n: &str, t: &str| {
+        let p = d.path().join(n);
+        fs::write(&p, t).unwrap();
+        p
+    };
+    let base = w("base", "a\nb\nc\nd\ne\n");
+    let left = w("left", "A\nb\nc\nd\ne\n");
+    let right = w("right", "a\nb\nc\nd\nE\n");
+    let s = bin()
+        .arg("merge3")
+        .arg(&base)
+        .arg(&left)
+        .arg(&right)
+        .output()
+        .unwrap();
+    assert_eq!(
+        s.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&s.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&s.stdout), "A\nb\nc\nd\nE\n");
+
+    let right2 = w("right2", "X\nb\nc\nd\ne\n");
+    let s = bin()
+        .arg("merge3")
+        .arg(&base)
+        .arg(&left)
+        .arg(&right2)
+        .output()
+        .unwrap();
+    assert_eq!(s.status.code(), Some(1));
+    let out = String::from_utf8_lossy(&s.stdout);
+    assert!(
+        out.contains("<<<<<<< left") && out.contains(">>>>>>> right"),
+        "{out}"
+    );
+
+    let o = d.path().join("out");
+    let s = bin()
+        .args(["merge3", "--on-conflict", "right", "-o"])
+        .arg(&o)
+        .arg(&base)
+        .arg(&left)
+        .arg(&right2)
+        .output()
+        .unwrap();
+    assert_eq!(
+        s.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&s.stderr)
+    );
+    assert_eq!(fs::read_to_string(&o).unwrap(), "X\nb\nc\nd\ne\n");
+}
+
+#[test]
+fn pick_remembers_first_item_and_clears() {
+    let d = tempfile::tempdir().unwrap();
+    let a = d.path().join("a.txt");
+    fs::write(&a, "a").unwrap();
+    let state = d.path().join("pick.txt");
+    let run = |args: &[&str]| {
+        bin()
+            .env("COMPARECARACAL_PICK_FILE", &state)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let o = run(&["pick", "--clear"]);
+    assert_eq!(o.status.code(), Some(0));
+    let o = run(&["pick", a.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(state.exists());
+    let o = run(&["pick"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("a.txt"));
+    // Picking the same item as second keeps it remembered and opens nothing.
+    let o = run(&["pick", "--compare", a.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("second item"));
+    let o = run(&["pick", "--clear"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(!state.exists());
+    let o = run(&[
+        "pick",
+        "--compare",
+        d.path().join("missing").to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+}
